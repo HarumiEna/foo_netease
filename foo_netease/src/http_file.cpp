@@ -37,26 +37,41 @@ public:
 				" 请求字节=" + std::to_string(p_bytes));
 		}
 
-		if (!ensure_stream(p_abort)) {
-			p_abort.check();   // 用户取消时抛 exception_aborted，而不是伪装成 I/O 故障
-			note_error("打开");
-			throw exception_io_data(("网易云音频流打开失败：" + m_last_error).c_str());
-		}
-
+		// 网络抖动 / 断网：这里必须「卡住等」，既不能抛异常也不能当 EOF。
+		//  · 抛异常 → foobar2000 当成文件损坏，直接切下一首；
+		//  · 返回 0  → 当成「播完」，同样切下一首。
+		// 所以反复重连（每次都从 m_pos 用 Range 续上），网络恢复后自动接着播；
+		// 等太久（约 80 秒）实在不行，才真的报错。
 		std::string error;
-		int64_t got = m_stream->read(p_buffer, p_bytes, &error);
-		if (got < 0) {
-			// 先区分"用户取消"与"真的失败"：取消必须抛 exception_aborted，
-			// 否则 foobar2000 会把取消当成文件损坏。
-			p_abort.check();
-			// 网络抖动：在当前位置重开一次再试。
-			m_stream->close();
-			if (ensure_stream(p_abort)) got = m_stream->read(p_buffer, p_bytes, &error);
-			if (got < 0) {
-				m_last_error = error;
-				note_error("读取");
-				throw exception_io_data(("网易云音频流读取失败（@" + std::to_string(m_pos) + "）：" + error).c_str());
+		int64_t got = -1;
+		bool retried = false;
+		for (int attempt = 0; attempt < 40; ++attempt) {
+			p_abort.check();   // 用户按停止 / 切歌时立刻退出重试
+			if (ensure_stream(p_abort)) {
+				got = m_stream->read(p_buffer, p_bytes, &error);
+				if (got > 0) break;
+				// 读到真结尾（或总长未知）才收工
+				if (got == 0 && (m_size < 0 || static_cast<int64_t>(m_pos) >= m_size)) break;
 			}
+			// 出错或提前 EOF：丢掉这条连接，下一轮重连再试
+			m_last_error = error;
+			if (m_stream) m_stream->close();
+			retried = true;
+			note_error("读取重试");
+			p_abort.sleep(2.0);
+		}
+		if (retried && got > 0) {
+			static std::atomic<int> resumed{ 0 };
+			if (resumed.fetch_add(1) < 20) {
+				netease_log::write("foo_netease: [自建流] 断流后已重连续读 pos=" +
+					std::to_string(m_pos) + " 总长=" + std::to_string(m_size));
+			}
+		}
+		if (got <= 0 && !(got == 0 && (m_size < 0 || static_cast<int64_t>(m_pos) >= m_size))) {
+			p_abort.check();
+			note_error("读取");
+			throw exception_io_data(("网易云音频流读取失败（@" + std::to_string(m_pos) + "）：" +
+				(m_last_error.empty() ? error : m_last_error)).c_str());
 		}
 		m_pos += static_cast<uint64_t>(got);
 		return static_cast<t_size>(got);

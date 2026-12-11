@@ -806,6 +806,7 @@ void rewrite_mapped_playlist(const std::string & key, FeedResult r, const std::s
 		return;
 	}
 
+
 	metadb_handle_list handles;
 	make_song_handles(r.tracks, level, handles);
 	if (handles.get_count() == 0) return;
