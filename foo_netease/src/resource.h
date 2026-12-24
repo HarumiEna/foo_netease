@@ -31,6 +31,10 @@
 #define IDC_NETEASE_DL_OPEN     1066
 #define IDC_NETEASE_DL_HINT     1067
 #define IDC_NETEASE_DL_LBL      1068
+#define IDC_NETEASE_SEP1        1072
+#define IDC_NETEASE_SEP2        1073
+#define IDC_NETEASE_SEP3        1074
+#define IDC_NETEASE_SEP4        1075
 
 #define IDC_LOGIN_QR            1010
 #define IDC_LOGIN_STATUS        1011

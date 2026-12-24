@@ -64,6 +64,8 @@ public:
 		COMMAND_HANDLER_EX(IDC_NETEASE_DL_BROWSE, BN_CLICKED, OnDownloadBrowse)
 		COMMAND_HANDLER_EX(IDC_NETEASE_DL_OPEN, BN_CLICKED, OnDownloadOpen)
 		COMMAND_HANDLER_EX(IDC_NETEASE_DL_DIR, EN_KILLFOCUS, OnDownloadDirChanged)
+		MSG_WM_VSCROLL(OnVScroll)
+		MSG_WM_MOUSEWHEEL(OnMouseWheel)
 	END_MSG_MAP()
 
 private:
@@ -79,11 +81,10 @@ private:
 		SetDlgItemText(IDC_NETEASE_DL_BROWSE, netease::to_wide("浏览…").c_str());
 		SetDlgItemText(IDC_NETEASE_DL_OPEN, netease::to_wide("打开文件夹").c_str());
 		SetDlgItemText(IDC_NETEASE_DL_HINT, netease::to_wide(
-			"右键播放列表里的歌 →「下载」，按当前音质存成「歌手 - 标题.格式」。").c_str());
+			"右键播放列表的歌 →「下载」，存成「歌手 - 标题.格式」。").c_str());
 		SetDlgItemText(IDC_NETEASE_DL_DIR, netease::to_wide(netease_data::download_dir()).c_str());
 		SetDlgItemText(IDC_NETEASE_HINT, netease::to_wide(
-			"「面板自己决定」= 组件不干预：列表里每行显示那首歌自己的封面，没有就是没有。"
-			"强制跟随「正在播放」/「选中项」时，列表里那一行的封面也会跟着变。").c_str());
+			"「面板自己决定」：组件不干预，列表每行显示那首歌自己的封面。").c_str());
 		SetDlgItemText(IDC_NETEASE_LOGIN_BTN, netease::to_wide("扫码登录").c_str());
 		SetDlgItemText(IDC_NETEASE_BROWSE_BTN, netease::to_wide("浏览歌单").c_str());
 		SetDlgItemText(IDC_NETEASE_LOGOUT_BTN, netease::to_wide("登出").c_str());
@@ -104,6 +105,7 @@ private:
 			netease::to_wide("列表光标跟随正在播放").c_str());
 		::CheckDlgButton(m_hWnd, IDC_NETEASE_FOLLOW_CURSOR,
 			netease_data::follow_cursor_enabled() ? BST_CHECKED : BST_UNCHECKED);
+		setup_scroll();
 		SetDlgItemText(IDC_NETEASE_STATUS_LBL, netease::to_wide("状态：").c_str());
 		SetDlgItemText(IDC_NETEASE_ACCOUNT_LBL, netease::to_wide("账号：").c_str());
 		SetDlgItemText(IDC_NETEASE_QUALITY_LBL, netease::to_wide("音质：").c_str());
@@ -240,6 +242,60 @@ private:
 		while (!dir.empty() && (dir[dir.size() - 1] == ' ' || dir[dir.size() - 1] == '\t')) dir.erase(dir.size() - 1);
 		netease::Session::instance().set_download_dir(dir);
 		log_line("foo_netease: 下载保存位置 = " + netease_data::download_dir());
+	}
+	// 本页内容比 foobar 给的可用高度高，自己实现竖向滚动：
+	// 内容总高 400 个对话框单位，可见高度由 foobar 决定。
+	static constexpr int kContentHeight = 262;
+	int m_scrollY = 0;
+
+	void setup_scroll() {
+		CRect rc;
+		if (!GetClientRect(&rc)) return;
+		SCROLLINFO si{};
+		si.cbSize = sizeof(si);
+		si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+		si.nMin = 0;
+		si.nMax = kContentHeight - 1;
+		si.nPage = static_cast<UINT>(rc.Height());
+		si.nPos = m_scrollY;
+		::SetScrollInfo(m_hWnd, SB_VERT, &si, TRUE);
+	}
+
+	void scroll_to(int y) {
+		CRect rc;
+		if (!GetClientRect(&rc)) return;
+		const int maxY = kContentHeight - rc.Height();
+		if (maxY <= 0) return;
+		if (y < 0) y = 0;
+		if (y > maxY) y = maxY;
+		const int dy = m_scrollY - y;
+		if (dy == 0) return;
+		m_scrollY = y;
+		::ScrollWindowEx(m_hWnd, 0, dy, nullptr, nullptr, nullptr, nullptr,
+			SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+		setup_scroll();
+	}
+
+	void OnVScroll(UINT code, UINT, CWindow) {
+		SCROLLINFO si{};
+		si.cbSize = sizeof(si);
+		si.fMask = SIF_ALL;
+		::GetScrollInfo(m_hWnd, SB_VERT, &si);
+		int y = m_scrollY;
+		switch (code) {
+		case SB_LINEUP: y -= 20; break;
+		case SB_LINEDOWN: y += 20; break;
+		case SB_PAGEUP: y -= static_cast<int>(si.nPage); break;
+		case SB_PAGEDOWN: y += static_cast<int>(si.nPage); break;
+		case SB_THUMBTRACK: y = si.nTrackPos; break;
+		default: break;
+		}
+		scroll_to(y);
+	}
+
+	BOOL OnMouseWheel(UINT, short delta, CPoint) {
+		scroll_to(m_scrollY - (delta > 0 ? 60 : -60));
+		return TRUE;
 	}
 	void refresh() {
 		auto & session = netease::Session::instance();

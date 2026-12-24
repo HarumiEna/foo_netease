@@ -257,6 +257,11 @@ private:
 			}
 		}
 		setup_track_columns();
+		// 歌单列表是 owner-draw，项高自己定：按字体高度 + 一点余量。
+		if (HWND pl = ::GetDlgItem(m_hWnd, IDC_BROWSE_PLAYLISTS)) {
+			::SendMessageW(pl, LB_SETITEMHEIGHT, 0,
+				static_cast<LPARAM>(netease_ui::scale(m_hWnd, 22)));
+		}
 		theme_track_header();
 
 		if (m_single || pending_search) {
@@ -324,9 +329,13 @@ private:
 		if (m_hiBrush) { ::DeleteObject(m_hiBrush); m_hiBrush = nullptr; }
 	}
 
-	void OnSize(UINT, CSize size) {
+	void OnSize(UINT, CSize) {
+		// 用真实客户区而不是消息里的 size：嵌进面板（WS_CHILD）时两者可能不一致，
+		// 按错的尺寸排会把控件排到窗口外面，界面上就是一块块黑底。
+		CRect cr;
+		if (!GetClientRect(&cr)) return;
 		apply_fonts();
-		layout(size.cx, size.cy);
+		layout(cr.Width(), cr.Height());
 	}
 
 	// 设置页改了「界面缩放」：重新设字体 + 重排，不用重启。
@@ -523,7 +532,35 @@ private:
 	}
 
 	void OnDrawItem(UINT, LPDRAWITEMSTRUCT dis) {
-		if (!dis || dis->CtlType != ODT_BUTTON) { SetMsgHandled(FALSE); return; }
+		if (!dis) { SetMsgHandled(FALSE); return; }
+		// 歌单列表自绘：系统画的选中项在暗色主题下会出现「高亮条盖住文字」
+		//（高亮底色和文字色撞了），这里用主题的 selection / selection_text 自己画。
+		if (dis->CtlID == IDC_BROWSE_PLAYLISTS) {
+			const bool sel = (dis->itemState & ODS_SELECTED) != 0;
+			if (!m_selBrush || m_bgColor != m_theme.background) rebuild_brushes();
+			::FillRect(dis->hDC, &dis->rcItem, sel ? m_selBrush : m_bgBrush);
+			::SetBkMode(dis->hDC, TRANSPARENT);
+			// 选中项的文字色按**底色亮度**现场算：主题给的 selection_text 有可能和
+			// selection 撞色（暗色主题下都算成深色），那选中项就整行看不见字。
+			COLORREF fg = m_theme.text;
+			if (sel) {
+				const COLORREF bg = m_theme.selection;
+				const int lum = (GetRValue(bg) * 299 + GetGValue(bg) * 587 +
+					GetBValue(bg) * 114) / 1000;
+				fg = (lum > 140) ? RGB(0, 0, 0) : RGB(255, 255, 255);
+			}
+			::SetTextColor(dis->hDC, fg);
+			wchar_t buf[512] = {};
+			::SendMessageW(dis->hwndItem, LB_GETTEXT, dis->itemID,
+				reinterpret_cast<LPARAM>(buf));
+			RECT rc = dis->rcItem;
+			rc.left += netease_ui::scale(m_hWnd, 6);
+			rc.right -= netease_ui::scale(m_hWnd, 4);
+			::DrawTextW(dis->hDC, buf, -1, &rc,
+				DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+			return;
+		}
+		if (dis->CtlType != ODT_BUTTON) { SetMsgHandled(FALSE); return; }
 		draw_button(dis);
 	}
 
@@ -850,6 +887,12 @@ private:
 		// 结果列表底部压在状态行上，两行文字叠在一起看不清。
 		const int bottom = netease_ui::scale(m_hWnd, 26 + 18 + 8);
 
+		// 账号栏（uid 那行）位置显式钉住：它之前一直用模板坐标，被布局挤到列表上时
+		// 会看起来像「列表第一项有一条奇怪的底色」。
+		if (HWND acc = ::GetDlgItem(m_hWnd, IDC_BROWSE_ACCOUNT)) {
+			::SetWindowPos(acc, nullptr, margin, netease_ui::scale(m_hWnd, 6),
+				left_w, netease_ui::scale(m_hWnd, 18), SWP_NOZORDER);
+		}
 		if (!m_single) {
 			::SetWindowPos(::GetDlgItem(m_hWnd, IDC_BROWSE_PLAYLISTS), nullptr, margin, top,
 				left_w, cy - top - margin * 2, SWP_NOZORDER);
@@ -1077,7 +1120,11 @@ private:
 		HWND list = ::GetDlgItem(m_hWnd, IDC_BROWSE_PLAYLISTS);
 		::SendMessageW(list, LB_RESETCONTENT, 0, 0);
 		for (const netease::PlaylistInfo & p : playlists) {
-			const std::string text = p.name + "  (" + std::to_string(p.track_count) + ")";
+			// 少数歌单（比如账号里某些自动生成的）名字是空的：直接拼出来就是一行空文字，
+			// 列表里看着像「一条空白高亮条」，所以给个兜底名字。
+			const std::string label = p.name.empty()
+				? ("歌单 " + std::to_string(p.id)) : p.name;
+			const std::string text = label + "  (" + std::to_string(p.track_count) + ")";
 			::SendMessageW(list, LB_ADDSTRING, 0,
 				reinterpret_cast<LPARAM>(netease::to_wide(text).c_str()));
 		}
@@ -1375,7 +1422,7 @@ HWND create_browse_embedded(HWND parent) {
 }
 
 // ---------------------------------------------------------------------------
-// 面板化：「歌单浏览」也能作为面板插进布局（默认 UI / Columns UI 都用这一套）。
+// 面板化：歌单浏览窗口也能作为面板插进布局（默认 UI）。
 // ---------------------------------------------------------------------------
 class BrowsePanelWindow : public ui_element_instance, public CWindowImpl<BrowsePanelWindow> {
 public:
@@ -1394,12 +1441,12 @@ public:
 		return g;
 	}
 	static GUID g_get_subclass() { return ui_element_subclass_utility; }
-	static void g_get_name(pfc::string_base & out) { out = "网易云音乐 · 歌单浏览"; }
+	static void g_get_name(pfc::string_base & out) { out = "浏览歌单"; }
 	static ui_element_config::ptr g_get_default_configuration() {
 		return ui_element_config::g_create_empty(g_get_guid());
 	}
 	static const char * g_get_description() {
-		return "把歌单浏览窗口作为面板插进布局。";
+		return "网易云音乐的歌单浏览：左边歌单、右边曲目，可以直接插进布局停靠。";
 	}
 
 	void notify(const GUID &, t_size, const void *, t_size) {}
@@ -1412,6 +1459,11 @@ public:
 
 	BOOL OnCreate(CREATESTRUCT *) {
 		m_child = create_browse_embedded(m_hWnd);
+		// OnSize 可能在这之前就发过了（那时 m_child 还是空），这里补一次。
+		CRect rc;
+		if (m_child && ::IsWindow(m_child) && GetClientRect(&rc)) {
+			::SetWindowPos(m_child, nullptr, 0, 0, rc.Width(), rc.Height(), SWP_NOZORDER);
+		}
 		return TRUE;
 	}
 
@@ -1431,13 +1483,13 @@ private:
 	HWND m_child = nullptr;
 
 public:
-	// ui_element_impl_withpopup 需要从这里取 callback（和 PanelWindow 一样）。
 	const ui_element_instance_callback_ptr m_callback;
 };
 
 class ui_element_browse_panel : public ui_element_impl_withpopup<BrowsePanelWindow> {};
 
 service_factory_single_t<ui_element_browse_panel> g_ui_element_browse_panel_factory;
+
 void show_browse_window(fb2k::hwnd_t parent) {
 	BrowseWindow::open(parent);
 }
