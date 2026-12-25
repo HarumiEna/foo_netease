@@ -11,6 +11,7 @@
 
 #include "component_log.h"
 #include "core/api.h"
+#include "core/http.h"
 #include "core/meta_cache.h"
 #include "cover_cache.h"
 #include "http_file.h"
@@ -209,6 +210,51 @@ void make_api(netease::CookieJar & jar, std::unique_ptr<netease::NeteaseApi> & h
 	holder->set_abort([&abort] { return abort.is_aborting(); });
 }
 
+// 从音频文件头里读出**精确**时长（毫秒）。返回 0 表示认不出这种格式。
+// 只在接口给的 dt 是 0 时才用，所以只覆盖最常见的两种：FLAC 和 MP4/M4A。
+int64_t probe_duration_ms(const unsigned char * p, size_t n) {
+	if (!p || n < 16) return 0;
+	// ---- FLAC：fLaC + STREAMINFO（采样率 20 位 + 总采样数 36 位）----
+	if (n >= 42 && std::memcmp(p, "fLaC", 4) == 0) {
+		const unsigned char * si = p + 8;   // 跳过 4 字节块头（类型 + 长度）
+		const uint32_t sr = (static_cast<uint32_t>(si[10]) << 12) |
+			(static_cast<uint32_t>(si[11]) << 4) | (si[12] >> 4);
+		const uint64_t total = (static_cast<uint64_t>(si[13] & 0x0F) << 32) |
+			(static_cast<uint64_t>(si[14]) << 24) | (static_cast<uint64_t>(si[15]) << 16) |
+			(static_cast<uint64_t>(si[16]) << 8) | static_cast<uint64_t>(si[17]);
+		if (sr > 0 && total > 0) {
+			return static_cast<int64_t>(total * 1000ULL / sr);
+		}
+	}
+	// ---- MP4 / M4A：moov/mvhd 里的 timescale 与 duration ----
+	for (size_t i = 0; i + 32 < n; ++i) {
+		if (std::memcmp(p + i, "mvhd", 4) != 0) continue;
+		const unsigned char * b = p + i + 4;
+		if (b[0] == 1 && i + 40 < n) {
+			// version 1：creation(8) modification(8) timescale(4) duration(8)
+			const uint32_t ts = (static_cast<uint32_t>(b[20]) << 24) |
+				(static_cast<uint32_t>(b[21]) << 16) | (static_cast<uint32_t>(b[22]) << 8) | b[23];
+			const uint64_t dur = (static_cast<uint64_t>(b[24]) << 56) |
+				(static_cast<uint64_t>(b[25]) << 48) | (static_cast<uint64_t>(b[26]) << 40) |
+				(static_cast<uint64_t>(b[27]) << 32) | (static_cast<uint64_t>(b[28]) << 24) |
+				(static_cast<uint64_t>(b[29]) << 16) | (static_cast<uint64_t>(b[30]) << 8) | b[31];
+			if (ts > 0 && dur > 0) {
+				return static_cast<int64_t>(dur * 1000ULL / ts);
+			}
+		} else {
+			// version 0：creation(4) modification(4) timescale(4) duration(4)
+			const uint32_t ts = (static_cast<uint32_t>(b[12]) << 24) |
+				(static_cast<uint32_t>(b[13]) << 16) | (static_cast<uint32_t>(b[14]) << 8) | b[15];
+			const uint32_t dur = (static_cast<uint32_t>(b[16]) << 24) |
+				(static_cast<uint32_t>(b[17]) << 16) | (static_cast<uint32_t>(b[18]) << 8) | b[19];
+			if (ts > 0 && dur > 0) {
+				return static_cast<int64_t>(static_cast<uint64_t>(dur) * 1000ULL / ts);
+			}
+		}
+		break;
+	}
+	return 0;
+}
 // 把响应里的 type 字段（"flac"/"mp3"/"FLAC"…）归一化成扩展名。
 std::string normalize_extension(const std::string & type) {
 	std::string ext;
@@ -370,7 +416,9 @@ public:
 						netease_log::write("foo_netease [input] 未能按格式选定解码器，回退让框架按路径选择（格式=" +
 							(format_type.empty() ? std::string("未知") : format_type) + "）");
 					}
-					input_entry::g_open_for_decoding(m_decoder, stream, url.c_str(), p_abort);
+					// 必须用**去掉查询串**的路径：框架按路径末尾的扩展名认格式，
+					// 直链的签名串（含 + / =）会把 ".m4a" 弄脏，结果就是「不支持的文件格式」。
+					input_entry::g_open_for_decoding(m_decoder, stream, clean_url.c_str(), p_abort);
 				}
 			} catch (const std::exception & ex) {
 				// 把"打开解码器"这一步的失败原因留下来——不然用户只会看到一句
@@ -415,6 +463,58 @@ public:
 		if (!track.title.empty()) p_info.meta_set("title", track.title.c_str());
 		if (!track.artists.empty()) p_info.meta_set("artist", track.artists.c_str());
 		if (!track.album.empty()) p_info.meta_set("album", track.album.c_str());
+		if (track.duration_ms <= 0) {
+			// 网易云对少数曲目（云盘、翻唱等）返回的 dt 是 0，列表里就没有时长。
+			// 这里直接读文件头拿**精确**时长（FLAC 的总采样数 / MP4 的 mvhd），
+			// 不做码率估算。结果按 id 缓存，同一首只读一次。
+			static std::mutex s_estMutex;
+			static std::unordered_map<int64_t, int64_t> s_estMs;
+			int64_t est = 0;
+			{
+				std::lock_guard<std::mutex> lock(s_estMutex);
+				auto it = s_estMs.find(m_id);
+				if (it != s_estMs.end()) est = it->second;
+			}
+			if (est <= 0) {
+				try {
+					netease::CookieJar jar;
+					std::unique_ptr<netease::NeteaseApi> holder;
+					make_api(jar, holder, p_abort);
+					const std::string lvl = m_level.empty()
+						? netease::Session::instance().quality() : m_level;
+					netease::SongUrlInfo u = holder->song_url_with_fallback(m_id, lvl);
+					if (!u.url.empty()) {
+						netease::CookieJar probe_jar;
+						probe_jar.deserialize(netease::Session::instance().cookie_header());
+						netease::HttpRequestOptions opt;
+						opt.timeout_ms = 15000;
+						opt.headers.push_back({ "Referer", "https://music.163.com" });
+						opt.headers.push_back({ "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+						opt.abort_requested = [&p_abort] { return p_abort.is_aborting(); };
+						netease::HttpStream stream;
+						std::string err;
+						if (stream.open(u.url, probe_jar, opt, 0, &err)) {
+							std::vector<char> buf(96 * 1024);
+							const int64_t got = stream.read(buf.data(), buf.size(), &err);
+							stream.close();
+							if (got > 0) {
+								est = probe_duration_ms(
+									reinterpret_cast<const unsigned char *>(buf.data()),
+									static_cast<size_t>(got));
+							}
+						}
+					}
+				} catch (...) {
+				}
+				if (est > 0) {
+					std::lock_guard<std::mutex> lock(s_estMutex);
+					s_estMs[m_id] = est;
+					netease_log::write("foo_netease: 曲目 " + std::to_string(m_id) +
+						" 接口没给时长，从文件头读出 " + std::to_string(est / 1000) + " 秒");
+				}
+			}
+			if (est > 0) track.duration_ms = est;
+		}
 		if (track.duration_ms > 0) p_info.set_length(static_cast<double>(track.duration_ms) / 1000.0);
 		// 音轨号：不写的话播放列表那一列就是问号，也没法按序号排序。
 		if (track.track_number > 0) {
