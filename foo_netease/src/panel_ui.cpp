@@ -1012,10 +1012,15 @@ private:
 		::AppendMenuW(menu, MF_STRING, 2, w("用这个来源替换当前播放列表").c_str());
 		// 只有歌单才能在新窗口里显示（其它来源没有歌单 id）。
 		::AppendMenuW(menu, MF_STRING | (is_playlist ? 0 : MF_GRAYED), 3, w("显示歌单（新窗口）").c_str());
+		::AppendMenuW(menu, MF_STRING, 5, w("重查音源状态（忽略 5 分钟冷却）").c_str());
 		::SetForegroundWindow(m_hWnd);
 		const int cmd = ::TrackPopupMenu(menu,
 			TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, m_hWnd, nullptr);
 		::DestroyMenu(menu);
+		if (cmd == 5) {
+			start_recheck();
+			return;
+		}
 		if (cmd == 3) {
 			if (!is_playlist) { set_status("这个来源不是歌单，无法在新窗口显示。"); return; }
 			netease_log::write("foo_netease [panel] 右键：在新窗口显示歌单 id=" + std::to_string(entry.id));
@@ -1039,6 +1044,23 @@ private:
 		if (!netease::Session::instance().logged_in()) { set_status("尚未登录。"); return; }
 		set_status("正在刷新歌单…");
 		load_playlists();
+	}
+
+
+	// 「重查音源状态」右键项：绕过 5 分钟 CD，强制重查所有播放列表里网易云曲目的音源状态。
+	void start_recheck() {
+		if (!netease::Session::instance().logged_in()) { set_status("尚未登录。"); return; }
+		set_status("正在重查音源状态…");
+		auto alive = m_alive;
+		netease_data::recheck_playlist_sources([this, alive](size_t checked, size_t no_source) {
+			if (!alive || !alive->alive) return;
+			if (checked == 0) {
+				set_status("没查到音源状态（播放列表里没有网易云曲目，或查询失败）。");
+				return;
+			}
+			set_status("音源状态已重查：" + std::to_string(checked) + " 首，其中 " +
+				std::to_string(no_source) + " 首无音源。");
+		});
 	}
 
 	// 读搜索框内容。

@@ -204,6 +204,13 @@ size_t start_downloads(const std::vector<int64_t> & ids, const std::string & lev
 //  · 播放时失败一次就自动跳到下一首。
 // 批量判定一批曲目有没有音源（工作线程调用；内部一次请求，命中不了的标成无音源）。
 void probe_no_source(netease::NeteaseApi & api, const std::vector<netease::TrackInfo> & tracks);
+// 清掉这些曲目的 5 分钟 CD（右键「重查音源状态」用），之后重新加载就会立刻重查。
+void probe_reset_cooldown(const std::vector<int64_t> & ids);
+// 强制重查这些 id 的音源状态（绕过 CD），异步。
+void recheck_songs(std::vector<int64_t> ids);
+// 手动强制重查：重新检查所有播放列表里 netease 曲目的音源状态（绕过 5 分钟 CD）。
+// 主线程调用；done 也会在主线程回调（检查曲目数, 其中无音源数）。
+void recheck_playlist_sources(std::function<void(size_t checked, size_t no_source)> done);
 void note_no_source(int64_t song_id);
 // 恢复：这首歌现在能拿到直链了（重新上架 / 补了版权），解除标记。
 void clear_no_source(int64_t song_id);

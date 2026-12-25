@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -1278,7 +1279,110 @@ void recent_local_prune_paths(const std::vector<std::string> & paths) {
 namespace {
 std::mutex g_nosrc_mutex;
 std::set<int64_t> g_no_source;
+std::set<int64_t> g_nosrc_dirty;              // 状态刚变过、需要让播放列表重读元数据的
+std::atomic<bool> g_nosrc_flush_posted{ false };
 std::atomic<bool> g_open_failed{ false };
+
+// 点击歌单加载时会对整批曲目做一次无音源判定。同一首歌如果 5 分钟内刚查过，
+// 就不再重复请求，避免频繁点歌单把接口打到限流（CD）。
+constexpr std::chrono::seconds kProbeCooldown{ 300 };
+std::unordered_map<int64_t, std::chrono::steady_clock::time_point> g_probe_at;
+
+// 返回这批 id 里「 CD 已过、可以再查」的部分，并顺便刷新它们的查询时间。
+std::vector<int64_t> probe_filter_due(const std::vector<int64_t> & ids) {
+	const auto now = std::chrono::steady_clock::now();
+	std::vector<int64_t> due;
+	due.reserve(ids.size());
+	std::lock_guard<std::mutex> lock(g_nosrc_mutex);
+	for (int64_t id : ids) {
+		auto it = g_probe_at.find(id);
+		if (it != g_probe_at.end() && now - it->second < kProbeCooldown) continue;
+		g_probe_at[id] = now;
+		due.push_back(id);
+	}
+	return due;
+}
+
+// 对给定 id 查直链并更新无音源标记。force=true 时无视 CD（手动重查用）。
+void probe_ids(netease::NeteaseApi & api, const std::vector<int64_t> & input, bool force) {
+	std::vector<int64_t> ids = input;
+	if (ids.empty()) return;
+	if (force) {
+		const auto now = std::chrono::steady_clock::now();
+		std::lock_guard<std::mutex> lock(g_nosrc_mutex);
+		for (int64_t id : ids) g_probe_at[id] = now;
+	} else {
+		// 5 分钟 CD：同一首歌刚查过就跳过，不重复发请求。
+		ids = probe_filter_due(ids);
+		if (ids.empty()) return;
+	}
+	std::vector<netease::SongUrlInfo> urls;
+	try {
+		// 用最低档查直链：有版权（含云盘）都能拿到 url，空的才是真无音源。
+		if (!api.song_urls(ids, "standard", urls).ok || urls.empty()) return;
+	} catch (...) {
+		return;
+	}
+	std::set<int64_t> playable;
+	std::set<int64_t> answered;
+	for (const netease::SongUrlInfo & u : urls) {
+		answered.insert(u.id);
+		if (u.url.empty()) continue;
+		playable.insert(u.id);
+		// 之前判过无音源、现在能拿到直链了（重新上架 / 补版权）→ 解除标记。
+		clear_no_source(u.id);
+	}
+	for (int64_t id : ids) {
+		// 只处理服务端确实回答了的 id，避免响应不全时误标。
+		if (answered.count(id) && playable.count(id) == 0) note_no_source(id);
+	}
+}
+
+// 把脏 id 涉及的播放列表条目重读一次元数据：播放列表显示的是缓存，
+// 标记变了不重读的话，标题上的「〔无音源〕」永远不会更新。
+void flush_no_source_dirty() {
+	std::set<int64_t> dirty;
+	{
+		std::lock_guard<std::mutex> lock(g_nosrc_mutex);
+		dirty.swap(g_nosrc_dirty);
+	}
+	g_nosrc_flush_posted.store(false);
+	if (dirty.empty()) return;
+	auto pm = playlist_manager::get();
+	if (!pm.is_valid()) {
+		netease_log::write("foo_netease [refresh] playlist_manager 无效，脏 id=" + std::to_string(dirty.size()));
+		return;
+	}
+	metadb_handle_list handles;
+	const t_size playlists = pm->get_playlist_count();
+	for (t_size p = 0; p < playlists; ++p) {
+		pm->playlist_enum_items(p, [&](size_t, const metadb_handle_ptr & h, bool) -> bool {
+			const char * path = h.is_valid() ? h->get_path() : nullptr;
+			if (!path) return true;
+			// 注意必须是**数组**：写成 const char * 的话 sizeof 是指针大小（8），
+			// 减一得 7，会从错误的位置解析 id（永远是 0），一个条目都匹配不上。
+			const char prefix[] = "netease://song/";
+			const int64_t id = std::strtoll(path + sizeof(prefix) - 1, nullptr, 10);
+			if (std::strncmp(path, prefix, sizeof(prefix) - 1) != 0) return true;
+			if (dirty.count(id)) handles.add_item(h);
+			return true;
+		}, bit_array_true());
+	}
+	if (handles.get_count() == 0) return;
+	netease_log::write("foo_netease: 无音源状态变化 " + std::to_string(dirty.size()) +
+		" 首，播放列表中命中 " + std::to_string(handles.get_count()) + " 条，重读元数据");
+	auto io = metadb_io_v2::get();
+	if (!io.is_valid()) return;
+	io->load_info_async(handles, metadb_io::load_info_force, nullptr,
+		metadb_io_v2::op_flag_silent | metadb_io_v2::op_flag_background, nullptr);
+	netease_log::write("foo_netease: 已刷新 " + std::to_string(handles.get_count()) +
+		" 个条目的无音源状态");
+}
+
+void schedule_no_source_flush() {
+	if (g_nosrc_flush_posted.exchange(true)) return;
+	fb2k::inMainThread([] { flush_no_source_dirty(); });
+}
 } // namespace
 
 void probe_no_source(netease::NeteaseApi & api,
@@ -1288,39 +1392,108 @@ void probe_no_source(netease::NeteaseApi & api,
 	for (const netease::TrackInfo & t : tracks) {
 		if (t.id > 0) ids.push_back(t.id);
 	}
-	if (ids.empty()) return;
-	std::vector<netease::SongUrlInfo> urls;
-	try {
-		// 用最低档查直链：有版权（含云盘）都能拿到 url，空的才是真无音源。
-		if (!api.song_urls(ids, "standard", urls).ok || urls.empty()) return;
-	} catch (...) {
+	probe_ids(api, ids, false);
+}
+void recheck_playlist_sources(std::function<void(size_t, size_t)> done) {
+	// 播放列表接口只能在主线程用：先把所有播放列表里的 netease 曲目 id 收起来。
+	std::set<int64_t> idSet;
+	auto pm = playlist_manager::get();
+	if (pm.is_valid()) {
+		const t_size playlists = pm->get_playlist_count();
+		for (t_size p = 0; p < playlists; ++p) {
+			pm->playlist_enum_items(p, [&](size_t, const metadb_handle_ptr & h, bool) -> bool {
+				const char * path = h.is_valid() ? h->get_path() : nullptr;
+				if (!path) return true;
+				const char prefix[] = "netease://song/";
+				if (std::strncmp(path, prefix, sizeof(prefix) - 1) != 0) return true;
+				const int64_t id = std::strtoll(path + sizeof(prefix) - 1, nullptr, 10);
+				if (id > 0) idSet.insert(id);
+				return true;
+			}, bit_array_true());
+		}
+	}
+	std::vector<int64_t> ids(idSet.begin(), idSet.end());
+	if (ids.empty()) {
+		if (done) done(0, 0);
 		return;
 	}
-	std::set<int64_t> playable;
-	for (const netease::SongUrlInfo & u : urls) {
-		if (u.url.empty()) continue;
-		playable.insert(u.id);
-		// 之前判过无音源、现在能拿到直链了（重新上架 / 补版权）→ 解除标记。
-		clear_no_source(u.id);
-	}
-	for (int64_t id : ids) {
-		if (playable.count(id) == 0) note_no_source(id);
-	}
+	fb2k::splitTask([ids, done] {
+		std::vector<int64_t> checked;
+		netease::CookieJar jar;
+		std::unique_ptr<netease::NeteaseApi> holder;
+		if (make_api(jar, holder)) {
+			// 分批查，别一次请求带太多 id。
+			const size_t kChunk = 100;
+			for (size_t off = 0; off < ids.size(); off += kChunk) {
+				const size_t end = (std::min)(ids.size(), off + kChunk);
+				std::vector<int64_t> chunk(ids.begin() + off, ids.begin() + end);
+				probe_ids(*holder, chunk, true);
+				checked.insert(checked.end(), chunk.begin(), chunk.end());
+			}
+		}
+		size_t no_source = 0;
+		for (int64_t id : checked) {
+			if (is_no_source(id)) ++no_source;
+		}
+		if (!checked.empty()) {
+			netease_log::write("foo_netease: 手动重查音源状态 " + std::to_string(checked.size()) +
+				" 首，其中无音源 " + std::to_string(no_source) + " 首");
+		}
+		if (done) {
+			const size_t n = checked.size();
+			fb2k::inMainThread([done, n, no_source] { done(n, no_source); });
+		}
+	});
 }
+
 void note_no_source(int64_t song_id) {
 	if (song_id <= 0) return;
 	std::lock_guard<std::mutex> lock(g_nosrc_mutex);
-	if (g_no_source.insert(song_id).second) {
+	const bool added = g_no_source.insert(song_id).second;
+	if (added) {
 		netease_log::write("foo_netease: 标记无音源 id=" + std::to_string(song_id));
+		// 只在状态真的变化时刷新：每点一次歌单都全量重读会打爆接口（还会触发限流）。
+		g_nosrc_dirty.insert(song_id);
+		schedule_no_source_flush();
 	}
 }
 
 void clear_no_source(int64_t song_id) {
 	if (song_id <= 0) return;
 	std::lock_guard<std::mutex> lock(g_nosrc_mutex);
-	if (g_no_source.erase(song_id) > 0) {
+	const bool removed = g_no_source.erase(song_id) > 0;
+	if (removed) {
 		netease_log::write("foo_netease: 已恢复有音源 id=" + std::to_string(song_id));
+		g_nosrc_dirty.insert(song_id);
+		schedule_no_source_flush();
 	}
+}
+
+void recheck_songs(std::vector<int64_t> ids) {
+	if (ids.empty()) return;
+	std::sort(ids.begin(), ids.end());
+	ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+	fb2k::splitTask([ids] {
+		netease::CookieJar jar;
+		std::unique_ptr<netease::NeteaseApi> holder;
+		if (!make_api(jar, holder)) return;
+		const size_t kChunk = 100;
+		for (size_t off = 0; off < ids.size(); off += kChunk) {
+			const size_t end = (std::min)(ids.size(), off + kChunk);
+			std::vector<int64_t> chunk(ids.begin() + off, ids.begin() + end);
+			probe_ids(*holder, chunk, true);
+		}
+		netease_log::write("foo_netease: 强制重查音源状态 " + std::to_string(ids.size()) + " 首");
+	});
+}
+
+void probe_reset_cooldown(const std::vector<int64_t> & ids) {
+	std::lock_guard<std::mutex> lock(g_nosrc_mutex);
+	if (ids.empty()) {          // 空 = 全部清掉（右键「重查音源状态」用）
+		g_probe_at.clear();
+		return;
+	}
+	for (int64_t id : ids) g_probe_at.erase(id);
 }
 
 bool is_no_source(int64_t song_id) {

@@ -1289,8 +1289,35 @@ private:
 		return chosen;
 	}
 
-	// 右键曲目列表：下一首播放（进播放队列）/ 添加 / 替换。
+	// 右键菜单：歌单列表（重查音源状态）/ 曲目列表（下一首播放、添加、替换、重查）。
 	void OnContextMenu(HWND wnd, CPoint pt) {
+		if (wnd == ::GetDlgItem(m_hWnd, IDC_BROWSE_PLAYLISTS)) {
+			if (pt.x == -1 && pt.y == -1) {
+				CRect rc;
+				if (::GetWindowRect(wnd, &rc)) { pt.x = rc.left + 30; pt.y = rc.top + 30; }
+			}
+			POINT client{ pt.x, pt.y };
+			::ScreenToClient(wnd, &client);
+			const LRESULT hit = ::SendMessageW(wnd, LB_ITEMFROMPOINT, 0,
+				MAKELPARAM(static_cast<short>(client.x), static_cast<short>(client.y)));
+			if (HIWORD(hit) != 0) return;
+			const int index = static_cast<int>(LOWORD(hit));
+			if (index < 0 || static_cast<size_t>(index) >= m_playlists.size()) return;
+			::SendMessageW(wnd, LB_SETCURSEL, static_cast<WPARAM>(index), 0);
+			HMENU menu = ::CreatePopupMenu();
+			::AppendMenuW(menu, MF_STRING, 1, netease::to_wide("重查音源状态").c_str());
+			::SetForegroundWindow(m_hWnd);
+			const int cmd = ::TrackPopupMenu(menu,
+				TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, m_hWnd, nullptr);
+			::DestroyMenu(menu);
+			if (cmd == 1) {
+				// 强制重查这个歌单：先清掉冷却，再重新加载（会重查这批曲目）。
+				netease_data::probe_reset_cooldown({});
+				set_status(netease::to_wide("正在重查音源状态…").c_str());
+				load_tracks_async(m_playlists[index].id);
+			}
+			return;
+		}
 		if (wnd != ::GetDlgItem(m_hWnd, IDC_BROWSE_TRACKS)) return;
 		if (pt.x == -1 && pt.y == -1) {          // 键盘唤出（菜单键）
 			CRect rc;
@@ -1300,14 +1327,38 @@ private:
 		::AppendMenuW(menu, MF_STRING, 1, netease::to_wide("下一首播放").c_str());
 		::AppendMenuW(menu, MF_STRING, 2, netease::to_wide("添加到当前播放列表").c_str());
 		::AppendMenuW(menu, MF_STRING, 3, netease::to_wide("替换当前播放列表").c_str());
+		::AppendMenuW(menu, MF_STRING, 4, netease::to_wide("重查音源状态").c_str());
 		const int cmd = ::TrackPopupMenu(menu,
 			TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, m_hWnd, nullptr);
 		::DestroyMenu(menu);
-		if (cmd < 1 || cmd > 3) return;
+		if (cmd < 1 || cmd > 4) return;
 
 		const std::vector<netease::TrackInfo> chosen = selected_tracks();
 		if (chosen.empty()) {
 			set_status(netease::to_wide("没有选中曲目。").c_str());
+			return;
+		}
+		if (cmd == 4) {
+			// 清掉这些曲目的 CD，然后重新加载当前显示的内容，让新状态刷新到列表里。
+			std::vector<int64_t> ids;
+			ids.reserve(chosen.size());
+			for (const netease::TrackInfo & t : chosen) ids.push_back(t.id);
+			netease_data::probe_reset_cooldown(ids);
+			set_status(netease::to_wide("正在重查音源状态…").c_str());
+			if (m_single) {
+				if (!m_searchKeyword.empty()) {
+					m_searchOffset = 0;
+					search_async(m_searchKeyword, 0, false);
+				} else if (m_singlePlaylist > 0) {
+					load_tracks_async(m_singlePlaylist);
+				}
+			} else {
+				HWND pl = ::GetDlgItem(m_hWnd, IDC_BROWSE_PLAYLISTS);
+				const int sel = pl ? static_cast<int>(::SendMessageW(pl, LB_GETCURSEL, 0, 0)) : -1;
+				if (sel >= 0 && static_cast<size_t>(sel) < m_playlists.size()) {
+					load_tracks_async(m_playlists[sel].id);
+				}
+			}
 			return;
 		}
 		if (cmd == 1) {

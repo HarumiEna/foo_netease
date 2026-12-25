@@ -125,6 +125,17 @@ int level_index(const std::string & level) {
 
 // 选中曲目**共同**支持的档位（低 → 高）；空表示这一项不该出现在菜单里。
 std::vector<std::string> shared_levels(metadb_handle_list_cref data) {
+	// 逐首查档位是**同步网络请求**（每首一次接口）。右键菜单打开时就会跑这段，
+	// 选中几百上千首（比如整张歌单）时会卡几十秒。这里先数一下网易云曲目数量，
+	// 太多就直接不显示「切换音质」——大批量换档位本来也没什么用。
+	t_size netease_count = 0;
+	for (t_size i = 0; i < data.get_count(); ++i) {
+		int64_t id = 0;
+		std::string query;
+		if (split_song_path(data[i]->get_path(), id, query)) {
+			if (++netease_count > 16) return {};
+		}
+	}
 	int top = -1;
 	bool any = false;
 	for (t_size i = 0; i < data.get_count(); ++i) {
@@ -423,6 +434,93 @@ public:
 };
 
 static contextmenu_item_factory_t<netease_download_item> g_netease_download_item_factory;
+
+
+
+// ---------------------------------------------------------------------------
+// 原版「播放列表管理器」右键菜单：「重查网易云音源状态」。
+//
+// 用 contextmenu_item_v2 + caller 判断：只在 caller_playlist_manager 时显示，
+// 其它右键菜单（歌曲列表等）里不出现。点击后对选中播放列表里的网易云曲目
+// （如果框架把条目传进来的话）强制重查；否则重查所有播放列表里的网易云曲目。
+// ---------------------------------------------------------------------------
+class playlist_manager_recheck_leaf : public contextmenu_item_node_root_leaf {
+public:
+	bool get_display_data(pfc::string_base & out, unsigned & flags,
+		metadb_handle_list_cref data, const GUID & caller) override {
+		// 诊断：看看原版播放列表管理器调用时 caller 到底是什么、data 有几条。
+		static std::atomic<int> logged{ 0 };
+		if (logged.fetch_add(1) < 6) {
+			netease_log::write("foo_netease [ctx] 查询重查项：caller=" +
+				std::string(pfc::print_guid(caller)) + " data=" + std::to_string(data.get_count()));
+		}
+		// 实测：右键歌单（播放列表）时 caller 是**空 GUID**、data 是整张歌单的条目；
+		// 歌曲右键则是 caller_active_playlist_selection。所以这里只对
+		// caller_playlist_manager 或空 caller 显示 —— 歌曲右键里不会出现。
+		const bool from_playlist =
+			caller == contextmenu_item::caller_playlist_manager || caller == pfc::guid_null;
+		if (!from_playlist) return false;
+		out = "重查网易云音源状态";
+		flags = 0;
+		return true;
+	}
+
+	bool get_description(pfc::string_base & out) override {
+		out = "重新查询播放列表里网易云曲目有没有音源（忽略 5 分钟冷却）";
+		return true;
+	}
+
+	void execute(metadb_handle_list_cref data, const GUID &) override {
+		std::vector<int64_t> ids;
+		std::set<int64_t> seen;
+		for (t_size i = 0; i < data.get_count(); ++i) {
+			int64_t id = 0;
+			std::string query;
+			if (!split_song_path(data[i]->get_path(), id, query)) continue;
+			if (seen.insert(id).second) ids.push_back(id);
+		}
+		netease_log::write("foo_netease: 播放列表管理器右键「重查网易云音源状态」—— " +
+			(ids.empty() ? std::string("重查全部播放列表") : ("重查 " + std::to_string(ids.size()) + " 首")));
+		if (!ids.empty()) {
+			netease_data::recheck_songs(ids);
+		} else {
+			netease_data::recheck_playlist_sources(nullptr);
+		}
+	}
+
+	GUID get_guid() override { return pfc::guid_null; }
+	bool is_mappable_shortcut() override { return false; }
+};
+
+class netease_playlist_manager_recheck : public contextmenu_item_v2 {
+public:
+	unsigned get_num_items() override { return 1; }
+
+	GUID get_item_guid(unsigned) override {
+		static const GUID guid = { 0x5b8a2c71, 0x4e93, 0x4d2a, { 0x9f, 0x16, 0x3a, 0x77, 0xc2, 0x48, 0x60, 0x1d } };
+		return guid;
+	}
+
+	void get_item_name(unsigned, pfc::string_base & out) override { out = "重查网易云音源状态"; }
+
+	bool get_item_description(unsigned, pfc::string_base & out) override {
+		out = "重新查询播放列表里网易云曲目有没有音源（忽略 5 分钟冷却）";
+		return true;
+	}
+
+	t_enabled_state get_enabled_state(unsigned) override { return contextmenu_item::DEFAULT_ON; }
+
+	GUID get_parent() override { return contextmenu_groups::root; }
+
+	contextmenu_item_node_root * instantiate_item(unsigned, metadb_handle_list_cref,
+		const GUID &) override {
+		return new playlist_manager_recheck_leaf();
+	}
+
+	void item_execute_simple(unsigned, const GUID &, metadb_handle_list_cref, const GUID &) override {}
+};
+
+static contextmenu_item_factory_t<netease_playlist_manager_recheck> g_netease_playlist_manager_recheck_factory;
 
 } // namespace
 
