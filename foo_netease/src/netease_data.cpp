@@ -1006,6 +1006,17 @@ void run_async(LivenessPtr alive, std::function<void(FeedResult)> done,
 			r.ok = false;
 			r.error = std::string("内部错误：") + ex.what();
 		}
+		// 顺手批量查一次播放权限：拿不到任何档位（playMaxBrLevel 为空 / 无字段）的
+		// 就是无版权 / 已下架。这样**播放前**就能标出来，不用等播到那首才发现。
+		if (r.ok && !r.tracks.empty()) {
+			try {
+				std::vector<int64_t> ids;
+				ids.reserve(r.tracks.size());
+				for (const netease::TrackInfo & t : r.tracks) ids.push_back(t.id);
+				probe_no_source(*holder, r.tracks);
+			} catch (...) {
+			}
+		}
 		post_result(alive, done, std::move(r));
 	});
 }
@@ -1264,6 +1275,62 @@ void recent_local_prune_paths(const std::vector<std::string> & paths) {
 		" 条已失效的本地记录");
 }
 
+namespace {
+std::mutex g_nosrc_mutex;
+std::set<int64_t> g_no_source;
+std::atomic<bool> g_open_failed{ false };
+} // namespace
+
+void probe_no_source(netease::NeteaseApi & api,
+	const std::vector<netease::TrackInfo> & tracks) {
+	std::vector<int64_t> ids;
+	ids.reserve(tracks.size());
+	for (const netease::TrackInfo & t : tracks) {
+		if (t.id > 0) ids.push_back(t.id);
+	}
+	if (ids.empty()) return;
+	std::vector<netease::SongUrlInfo> urls;
+	try {
+		// 用最低档查直链：有版权（含云盘）都能拿到 url，空的才是真无音源。
+		if (!api.song_urls(ids, "standard", urls).ok || urls.empty()) return;
+	} catch (...) {
+		return;
+	}
+	std::set<int64_t> playable;
+	for (const netease::SongUrlInfo & u : urls) {
+		if (u.url.empty()) continue;
+		playable.insert(u.id);
+		// 之前判过无音源、现在能拿到直链了（重新上架 / 补版权）→ 解除标记。
+		clear_no_source(u.id);
+	}
+	for (int64_t id : ids) {
+		if (playable.count(id) == 0) note_no_source(id);
+	}
+}
+void note_no_source(int64_t song_id) {
+	if (song_id <= 0) return;
+	std::lock_guard<std::mutex> lock(g_nosrc_mutex);
+	if (g_no_source.insert(song_id).second) {
+		netease_log::write("foo_netease: 标记无音源 id=" + std::to_string(song_id));
+	}
+}
+
+void clear_no_source(int64_t song_id) {
+	if (song_id <= 0) return;
+	std::lock_guard<std::mutex> lock(g_nosrc_mutex);
+	if (g_no_source.erase(song_id) > 0) {
+		netease_log::write("foo_netease: 已恢复有音源 id=" + std::to_string(song_id));
+	}
+}
+
+bool is_no_source(int64_t song_id) {
+	std::lock_guard<std::mutex> lock(g_nosrc_mutex);
+	return g_no_source.count(song_id) != 0;
+}
+
+void note_open_failed() { g_open_failed.store(true); }
+
+bool take_open_failed() { return g_open_failed.exchange(false); }
 void recent_local_add(int64_t song_id) {
 	if (song_id <= 0) return;
 	{

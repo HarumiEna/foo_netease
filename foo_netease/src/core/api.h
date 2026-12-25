@@ -206,6 +206,11 @@ public:
 	ApiCall song_privileges(const std::vector<int64_t> & ids,
 		std::vector<std::pair<int64_t, std::string>> & out);
 
+	// 批量取播放直链（一次请求查多首）。用来判断「有没有音源」：
+	// url 为空即真的放不了。云盘曲目也能拿到 url，所以不会误判。
+	ApiCall song_urls(const std::vector<int64_t> & ids, const std::string & level,
+		std::vector<SongUrlInfo> & out);
+
 
 	CookieJar & jar() { return m_jar; }
 	void set_user_agent(const std::string & ua) { m_user_agent = ua; }

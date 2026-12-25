@@ -97,6 +97,19 @@ public:
 
 	void on_playback_stop(play_control::t_stop_reason p_reason) override {
 		netease_data::set_now_playing_path(std::string());
+		// 无音源的曲目：打开失败一次就自动跳到下一首，不要让播放停在那儿。
+		// 连跳 5 首都失败就停下，避免整张列表全是无版权时疯狂翻页。
+		if (netease_data::take_open_failed()) {
+			static std::atomic<int> skipped{ 0 };
+			if (skipped.fetch_add(1) < 5) {
+				netease_log::write("foo_netease: 无音源，自动跳过（第 " +
+					std::to_string(skipped.load()) + " 首）");
+				// 不能在播放回调里直接 start，排到主线程队列。
+				fb2k::inMainThread([] {
+					playback_control::get()->start(playback_control::track_command_next, false);
+				});
+			}
+		}
 		if (p_reason == play_control::stop_reason_eof) {
 			netease_data::fm_radio_on_eof();
 		}

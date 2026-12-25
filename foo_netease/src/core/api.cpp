@@ -243,6 +243,40 @@ SongUrlInfo NeteaseApi::song_url(int64_t id, const std::string & level, const st
 	return info;
 }
 
+ApiCall NeteaseApi::song_urls(const std::vector<int64_t> & ids, const std::string & level,
+	std::vector<SongUrlInfo> & out) {
+	out.clear();
+	if (ids.empty()) {
+		ApiCall none;
+		none.ok = true;
+		return none;
+	}
+	std::string list;
+	for (size_t i = 0; i < ids.size(); ++i) {
+		if (i) list += ',';
+		list += std::to_string(ids[i]);
+	}
+	const std::string body = "{\"ids\":\"[" + list + "]\",\"level\":\"" +
+		json::escape(level) + "\",\"encodeType\":\"mp3\"}";
+	ApiCall call = weapi_post("/song/enhance/player/url/v1", body);
+	if (!call.ok) return call;
+	const json::Value * data = call.json.find("data");
+	if (!data || !data->is_array()) return call;
+	for (size_t i = 0; i < data->size(); ++i) {
+		const json::Value * item = data->at(i);
+		if (!item) continue;
+		SongUrlInfo info;
+		info.ok = true;
+		if (const json::Value * v = item->find("id")) info.id = v->as_int64();
+		if (const json::Value * v = item->find("url")) info.url = v->as_string();
+		if (const json::Value * v = item->find("br")) info.br = v->as_int64();
+		if (const json::Value * v = item->find("size")) info.size = v->as_int64();
+		if (const json::Value * v = item->find("fee")) info.fee = v->as_int64();
+		if (const json::Value * v = item->find("type")) info.type = v->as_string();
+		out.push_back(std::move(info));
+	}
+	return call;
+}
 SongUrlInfo NeteaseApi::song_url_with_fallback(int64_t id, const std::string & preferred_level,
 	std::string * used_level) {
 	// 顺序固定：越往右越容易拿到。exhigh 未登录时服务端会自动降到 standard，

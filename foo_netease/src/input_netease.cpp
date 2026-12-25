@@ -298,6 +298,9 @@ bool resolve_cdn_url(int64_t id, const std::string & level_hint, std::string & u
 		return true;
 	}
 
+	// 记成「无音源」：get_info 会给它挂 %netease_nosource%，播放时也会自动跳过。
+	netease_data::note_no_source(id);
+	netease_data::note_open_failed();
 	error = info.error.empty() ? "拿不到播放直链" : info.error;
 	out_type.clear();
 	if (info.has_free_trial) {
@@ -460,7 +463,16 @@ public:
 				"」artist=「" + track.artists + "」album=「" + track.album +
 				"」时长ms=" + std::to_string(track.duration_ms));
 		}
-		if (!track.title.empty()) p_info.meta_set("title", track.title.c_str());
+		// 无音源的曲目直接在标题前加标记：不依赖播放列表的颜色规则，一眼就能看到。
+		const bool no_source = netease_data::is_no_source(m_id);
+		if (!track.title.empty()) {
+			if (no_source) {
+				const std::string marked = "〔无音源〕" + track.title;
+				p_info.meta_set("title", marked.c_str());
+			} else {
+				p_info.meta_set("title", track.title.c_str());
+			}
+		}
 		if (!track.artists.empty()) p_info.meta_set("artist", track.artists.c_str());
 		if (!track.album.empty()) p_info.meta_set("album", track.album.c_str());
 		if (track.duration_ms <= 0) {
@@ -526,6 +538,10 @@ public:
 
 		// 自定义字段留给 metadb_display_field_provider / titleformat 用。
 		p_info.meta_set("netease_id", std::to_string(m_id).c_str());
+		// 供播放列表颜色规则置灰用（可选）。
+		if (no_source) {
+			p_info.meta_set("netease_nosource", "1");
+		}
 		// 源歌单内序号：加一列 %netease_no% 就能在本地乱序后按它一键还原歌单原顺序。
 		if (m_playlist_no > 0) {
 			p_info.meta_set("netease_no", std::to_string(m_playlist_no).c_str());

@@ -198,6 +198,20 @@ bool local_file_for(int64_t song_id, std::string & path);
 // 下载一批曲目（后台线程，每首一个任务）。返回真正受理的数量（同 id 已在下载中的会跳过）。
 size_t start_downloads(const std::vector<int64_t> & ids, const std::string & level = std::string());
 
+// ---- 无音源标记 ----
+// 直链解析失败（无版权 / 已下架 / 需会员）的曲目记在这里：
+//  · input 的 get_info 会给它挂 %netease_nosource% 字段，播放列表可按它置灰；
+//  · 播放时失败一次就自动跳到下一首。
+// 批量判定一批曲目有没有音源（工作线程调用；内部一次请求，命中不了的标成无音源）。
+void probe_no_source(netease::NeteaseApi & api, const std::vector<netease::TrackInfo> & tracks);
+void note_no_source(int64_t song_id);
+// 恢复：这首歌现在能拿到直链了（重新上架 / 补了版权），解除标记。
+void clear_no_source(int64_t song_id);
+bool is_no_source(int64_t song_id);
+// 刚有曲目因为拿不到直链而打开失败（供 play_callback 判断要不要自动跳过）。
+void note_open_failed();
+bool take_open_failed();
+
 void recent_local_add(int64_t song_id);
 void recent_local_add_file(const std::string & path, const std::string & title,
 	const std::string & artists, const std::string & album, int64_t duration_ms);

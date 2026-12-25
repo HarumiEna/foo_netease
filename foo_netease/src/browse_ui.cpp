@@ -1036,6 +1036,9 @@ private:
 			}
 			if (!missing.empty()) summary += "，有 " + std::to_string(missing.size()) + " 首取不到元数据";
 
+			// 无音源判定：一次请求查整批，标记过之后列表里就会带「〔无音源〕」。
+			netease_data::probe_no_source(api, tracks);
+
 			if (!alive->alive) return;
 			fb2k::inMainThread([alive, tracks, summary] {
 				auto * self = static_cast<BrowseWindow *>(alive->owner);
@@ -1071,6 +1074,9 @@ private:
 			} else {
 				summary = "搜索「" + keyword + "」：" + std::to_string(tracks.size()) + " 首";
 			}
+			// 搜索结果同样做一次无音源判定。
+			netease_data::probe_no_source(api, tracks);
+
 			if (!alive->alive) return;
 			fb2k::inMainThread([alive, tracks, summary, offset, append, empty_page] {
 				auto * self = static_cast<BrowseWindow *>(alive->owner);
@@ -1143,7 +1149,14 @@ private:
 		for (size_t i = 0; i < tracks.size(); ++i) {
 			const netease::TrackInfo & t = tracks[i];
 			const std::wstring index = std::to_wstring(start + i + 1);
-			const std::wstring title = netease::to_wide(t.title);
+			// 无音源的曲目在标题前加标记（面板列表走的是 TrackInfo，不经过 metadb 的 get_info）。
+			std::wstring title = netease::to_wide(t.title);
+			const bool no_src = netease_data::is_no_source(t.id);
+			if (no_src) title = L"〔无音源〕" + title;
+			if (i < 3 || no_src) {
+				netease_log::write("foo_netease [browse] 曲目行 id=" + std::to_string(t.id) +
+					" 无音源=" + (no_src ? "是" : "否") + " 标题=「" + t.title + "」");
+			}
 			const std::wstring artists = netease::to_wide(t.artists);
 			const std::wstring album = netease::to_wide(t.album);
 			const std::wstring duration = netease::to_wide(format_duration(t.duration_ms));
