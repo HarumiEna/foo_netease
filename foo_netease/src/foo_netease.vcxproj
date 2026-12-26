@@ -17,6 +17,8 @@
       <Configuration>Release</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
+
+
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{80500358-73BB-49E0-B26A-8B20DA6E7E88}</ProjectGuid>
@@ -208,6 +210,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="scrobble.cpp" />
     <ClCompile Include="preferences.cpp" />
     <ClCompile Include="PCH.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>

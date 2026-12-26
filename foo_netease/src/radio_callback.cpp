@@ -1,11 +1,15 @@
 #include "stdafx.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "component_log.h"
 #include "cover_cache.h"
 #include "netease_data.h"
+#include "scrobble.h"
+#include "core/meta_cache.h"
 
 // 漫游电台的自动续播。
 //
@@ -19,10 +23,77 @@ namespace {
 class fm_radio_callback : public play_callback_static {
 public:
 	unsigned get_flags() override {
-		return flag_on_playback_new_track | flag_on_playback_stop;
+		return flag_on_playback_new_track | flag_on_playback_stop |
+			flag_on_playback_pause | flag_on_playback_time;
+	}
+
+	// ---- 账号「最近播放」同步（NCBL：开始 _plv、结束 _pld）----
+	struct PlaySession {
+		bool active = false;
+		bool started = false;
+		bool paused = false;
+		int64_t id = 0;
+		std::string level;
+		int bitrate = 320;
+		int64_t duration = 0;
+		uint64_t start_tick = 0;
+		uint64_t pause_mark = 0;
+		uint64_t paused_ms = 0;
+		int64_t last_position = 0;
+	} m_sess;
+
+	static uint64_t tick_ms() { return static_cast<uint64_t>(GetTickCount64()); }
+
+	static std::string level_from_query(const char * query) {
+		if (!query) return std::string("exhigh");
+		const std::string q(query);
+		const size_t pos = q.find("level=");
+		if (pos == std::string::npos) return std::string("exhigh");
+		const size_t end = q.find('&', pos + 6);
+		const std::string v = q.substr(pos + 6, end == std::string::npos ? std::string::npos : end - pos - 6);
+		return v.empty() ? std::string("exhigh") : v;
+	}
+
+	static int bitrate_for_level(const std::string & level) {
+		if (level == "standard") return 128;
+		if (level == "higher") return 192;
+		if (level == "exhigh") return 320;
+		if (level == "lossless") return 999;
+		if (level == "hires") return 1999;
+		if (level == "jyeffect" || level == "sky" || level == "jymaster") return 999;
+		return 320;
+	}
+
+	void begin_play_session(metadb_handle_ptr const & track, int64_t id, const std::string & level,
+		int64_t duration) {
+		m_sess = PlaySession();
+		m_sess.active = true;
+		m_sess.id = id;
+		m_sess.level = level;
+		m_sess.bitrate = bitrate_for_level(level);
+		m_sess.duration = duration;
+		m_sess.start_tick = tick_ms();
+		(void)track;
+	}
+
+	void finish_play_session(bool natural_end) {
+		if (!m_sess.active) return;
+		if (m_sess.started) {
+			const uint64_t now = tick_ms();
+			const uint64_t elapsed = now > m_sess.start_tick ? now - m_sess.start_tick : 0;
+			uint64_t paused = m_sess.paused_ms;
+			if (m_sess.paused && now > m_sess.pause_mark) paused += now - m_sess.pause_mark;
+			int64_t played = (elapsed > paused) ? static_cast<int64_t>((elapsed - paused) / 1000) : 0;
+			if (played < 1) played = m_sess.last_position;
+			if (played < 0) played = 0;
+			netease_scrobble::report_played(m_sess.id, m_sess.level, m_sess.bitrate, m_sess.duration,
+				played, natural_end ? "playend" : "ui");
+		}
+		m_sess = PlaySession();
 	}
 
 	void on_playback_new_track(metadb_handle_ptr p_track) override {
+		finish_play_session(false);   // 切歌：上一首若还没收尾，先按「用户切走」上报 _pld
 		// 在主线程把"正在播放"的路径记下来，给封面回退（它在别的线程）读。
 		if (p_track.is_valid()) {
 			const char * path = p_track->get_path();
@@ -64,6 +135,18 @@ public:
 					netease_cover::prefetch_async(id);
 					// 本机播放记录：服务端不认 foobar2000 的播放，自己记一份。
 					netease_data::recent_local_add(id);
+					// 账号最近播放同步：记下这一首的档位/时长，真正出声 >=1s 再发 _plv。
+					const char * q = std::strchr(path, '?');
+					const std::string level = level_from_query(q ? q + 1 : nullptr);
+					double len = p_track->get_length();
+					int64_t duration = len > 0 ? static_cast<int64_t>(len + 0.5) : 0;
+					if (duration <= 0) {
+						netease::TrackInfo cached;
+						if (netease::MetaCache::instance().get(id, cached) && cached.duration_ms > 0) {
+							duration = cached.duration_ms / 1000;
+						}
+					}
+					begin_play_session(p_track, id, level, duration);
 				}
 			} else if (is_local_file) {
 				// 只有 foobar2000 认得的音频文件才记：用户把 .fb2k-component / .txt 之类
@@ -96,6 +179,8 @@ public:
 	}
 
 	void on_playback_stop(play_control::t_stop_reason p_reason) override {
+		// 自然播完 -> playend；用户切歌/停止 -> ui。
+		finish_play_session(p_reason == play_control::stop_reason_eof);
 		netease_data::set_now_playing_path(std::string());
 		// 无音源的曲目：打开失败一次就自动跳到下一首，不要让播放停在那儿。
 		// 连跳 5 首都失败就停下，避免整张列表全是无版权时疯狂翻页。
@@ -118,11 +203,30 @@ public:
 	// 其余事件不关心（get_flags 里也没要），但仍需实现。
 	void on_playback_starting(play_control::t_track_command, bool) override {}
 	void on_playback_seek(double) override {}
-	void on_playback_pause(bool) override {}
+
+	void on_playback_pause(bool paused) override {
+		if (!m_sess.active) return;
+		const uint64_t now = tick_ms();
+		if (paused) {
+			if (!m_sess.paused) { m_sess.paused = true; m_sess.pause_mark = now; }
+		} else if (m_sess.paused) {
+			if (now > m_sess.pause_mark) m_sess.paused_ms += now - m_sess.pause_mark;
+			m_sess.paused = false;
+			m_sess.pause_mark = 0;
+		}
+	}
+
 	void on_playback_edited(metadb_handle_ptr) override {}
 	void on_playback_dynamic_info(const file_info &) override {}
 	void on_playback_dynamic_info_track(const file_info &) override {}
-	void on_playback_time(double) override {}
+
+	void on_playback_time(double t) override {
+		if (!m_sess.active) return;
+		if (t > m_sess.last_position) m_sess.last_position = static_cast<int64_t>(t);
+		if (!m_sess.started && t >= 1.0) {
+			m_sess.started = true;   // 真正出声满 1 秒才算一次播放；结束/切走时再上报
+		}
+	}
 	void on_volume_change(float) override {}
 };
 
