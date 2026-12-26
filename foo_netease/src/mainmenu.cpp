@@ -147,6 +147,17 @@ std::vector<std::string> shared_levels(metadb_handle_list_cref data) {
 		if (!split_song_path(data[i]->get_path(), id, query)) continue;   // 不是网易云的曲目
 		if (seen.insert(id).second) ids.push_back(id);
 	}
+	// 单曲右键：直接同步查一次（最多一两个请求，很快就回），保证菜单里一定有
+	// 「切换音质」这一项。多选（>1 首）才走缓存 + 后台预取，避免 16 首以内又卡。
+	if (ids.size() == 1) {
+		const std::vector<std::string> avail = netease_data::available_levels(ids[0]);
+		if (avail.empty()) return {};
+		const int one = level_index(avail.back());
+		if (one < 0) return {};
+		std::vector<std::string> out;
+		for (int i = 0; i <= one; ++i) out.push_back(netease::kQualityOptions[i].level);
+		return out;
+	}
 	int top = -1;
 	for (int64_t id : ids) {
 		std::vector<std::string> avail;
