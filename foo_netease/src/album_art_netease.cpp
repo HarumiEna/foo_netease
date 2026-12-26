@@ -2,6 +2,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -18,6 +20,8 @@
 #include "core/meta_cache.h"
 #include "cover_cache.h"
 #include "netease_data.h"
+#include "song_cache.h"
+#include "win_utf8.h"
 #include "session.h"
 
 // 封面（album art）。
@@ -65,10 +69,24 @@ bool fetch_cover_bytes(const std::string & url, std::string & bytes, abort_callb
 	return !bytes.empty();
 }
 
+// 按设置里的「封面尺寸」给 picUrl 拼上 param=<边长>y<边长>（issue #5）。
+// 尺寸设成「原图」时原样返回。**下载歌曲嵌封面显式用的是原图，不经过这里。**
+std::string sized_cover_url(const std::string & url) {
+	const int px = netease::Session::instance().cover_size();
+	if (px <= 0 || url.empty()) return url;   // 0 = 原图
+	const std::string param = "param=" + std::to_string(px) + "y" + std::to_string(px);
+	const size_t p = url.find("param=");
+	if (p != std::string::npos) {
+		const size_t amp = url.find('&', p);
+		return url.substr(0, p) + param + (amp == std::string::npos ? std::string() : url.substr(amp));
+	}
+	return url + (url.find('?') == std::string::npos ? "?" : "&") + param;
+}
+
 // 查封面地址：先看元数据缓存，未命中再补一次接口（和 input 的 get_info 同一条路径）。
 std::string cover_url_for(int64_t id, abort_callback & abort) {
 	netease::TrackInfo track;
-	if (netease::MetaCache::instance().get(id, track) && !track.cover_url.empty()) return track.cover_url;
+	if (netease::MetaCache::instance().get(id, track) && !track.cover_url.empty()) return sized_cover_url(track.cover_url);
 
 	netease::CookieJar jar;
 	jar.deserialize(netease::Session::instance().cookie_header());
@@ -79,7 +97,7 @@ std::string cover_url_for(int64_t id, abort_callback & abort) {
 	netease::ApiCall call = api->song_details(ids, out);
 	if (call.ok && !out.empty()) {
 		netease::MetaCache::instance().put(out[0]);
-		return out[0].cover_url;
+		return sized_cover_url(out[0].cover_url);
 	}
 	return std::string();
 }
@@ -279,19 +297,7 @@ void evict_locked() {
 	}
 }
 
-} // namespace
-
-bool get(int64_t id, std::string & bytes) {
-	if (id <= 0) return false;
-	std::lock_guard<std::mutex> lock(g_mutex);
-	auto it = g_bytes.find(id);
-	if (it == g_bytes.end()) return false;
-	bytes = *it->second;
-	return true;
-}
-
-void put(int64_t id, const std::string & bytes) {
-	if (id <= 0 || bytes.empty()) return;
+void store_memory(int64_t id, const std::string & bytes) {
 	std::lock_guard<std::mutex> lock(g_mutex);
 	auto old = g_bytes.find(id);
 	if (old != g_bytes.end()) {
@@ -303,6 +309,63 @@ void put(int64_t id, const std::string & bytes) {
 	g_bytes[id] = copy;
 	g_order.push_back(id);
 	evict_locked();
+}
+
+bool read_file_bytes(const std::string & path, std::string & out) {
+	std::error_code ec;
+	const std::filesystem::path p(netease::to_wide(path));
+	const auto sz = std::filesystem::file_size(p, ec);
+	if (ec || sz == 0 || sz > 32u * 1024u * 1024u) return false;
+	std::ifstream in(p, std::ios::binary);
+	if (!in) return false;
+	out.resize(static_cast<size_t>(sz));
+	in.read(&out[0], static_cast<std::streamsize>(sz));
+	if (!in) { out.clear(); return false; }
+	return true;
+}
+
+void write_file_bytes(const std::string & path, const std::string & bytes) {
+	std::error_code ec;
+	const std::filesystem::path p(netease::to_wide(path));
+	std::filesystem::create_directories(p.parent_path(), ec);
+	std::ofstream out(p, std::ios::binary | std::ios::trunc);
+	if (!out) return;
+	out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+} // namespace
+
+bool get(int64_t id, std::string & bytes) {
+	if (id <= 0) return false;
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		auto it = g_bytes.find(id);
+		if (it != g_bytes.end()) {
+			bytes = *it->second;
+			return true;
+		}
+	}
+	// 内存没有 → 看磁盘缓存（按当前尺寸存；重启后不用重新下载）。
+	const std::string p = netease_cache::cover_path(id, netease::Session::instance().cover_size());
+	if (!read_file_bytes(p, bytes)) return false;
+	store_memory(id, bytes);
+	netease_cache::touch(p);
+	return true;
+}
+
+void put(int64_t id, const std::string & bytes) {
+	if (id <= 0 || bytes.empty()) return;
+	store_memory(id, bytes);
+	const std::string p = netease_cache::cover_path(id, netease::Session::instance().cover_size());
+	write_file_bytes(p, bytes);
+	netease_cache::maintain_async();
+}
+
+void clear() {
+	std::lock_guard<std::mutex> lock(g_mutex);
+	g_bytes.clear();
+	g_order.clear();
+	g_total = 0;
 }
 
 size_t count() {

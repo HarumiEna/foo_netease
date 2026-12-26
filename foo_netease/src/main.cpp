@@ -3,6 +3,7 @@
 #include "lyric_store.h"
 #include "meta_store.h"
 #include "netease_data.h"
+#include "song_cache.h"
 #include "session.h"
 #include "theme.h"
 
@@ -14,7 +15,7 @@
 // 组件标识。
 DECLARE_COMPONENT_VERSION(
 	"网易云音乐 (Netease Cloud Music)",
-	"0.24.5",
+	"0.25.0",
 	"在 foobar2000 内登录网易云音乐账号、浏览歌单并直接播放。\n"
 	"\n"
 	"功能：\n"
@@ -86,6 +87,7 @@ public:
 		netease_lyric::cleanup_lrc_files();
 		netease_data::recent_local_load();
 		netease_data::downloads_load();
+		netease_cache::maintain_async();   // 按容量上限清一次缓存（最久没听的先删）
 		// 先记一次“当前选中项”，免得用户不改选中项时「封面跟随：选中项」没有可用值。
 		capture_focus_path();
 		netease_log::write("foo_netease: 当前选中项 = " +

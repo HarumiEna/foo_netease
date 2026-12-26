@@ -6,7 +6,7 @@ foobar2000 的网易云音乐组件：登录账号、浏览歌单、直接播放
 
 [![Stars](https://img.shields.io/github/stars/HarumiEna/foo_netease?style=flat-square&label=Stars&color=blue)](https://github.com/HarumiEna/foo_netease/stargazers) [![Forks](https://img.shields.io/github/forks/HarumiEna/foo_netease?style=flat-square&label=Forks&color=blue)](https://github.com/HarumiEna/foo_netease/forks) [![Downloads](https://img.shields.io/github/downloads/HarumiEna/foo_netease/total?style=flat-square&label=Downloads&color=green)](https://github.com/HarumiEna/foo_netease/releases)
 
-- 版本 **0.24.5** ｜ Windows ｜ foobar2000 **v2.x**（x64 / Win32）
+- 版本 **0.25.0** ｜ Windows ｜ foobar2000 **v2.x**（x64 / Win32）
 - 需要 foobar2000 2.0 或更高版本
 - 第三方个人作品，与网易云音乐官方无关
 
@@ -25,6 +25,8 @@ foobar2000 的网易云音乐组件：登录账号、浏览歌单、直接播放
 - **专辑封面**：列表里每行显示那首歌自己的封面，没有就不显示；设置里「封面跟随」可让歌词窗口上方那块大封面跟随正在播放或选中的歌（默认不干预）
 - **歌词**：播放时把歌词写到 foobar2000 配置目录的 `lyrics` 文件夹（ESLyric 等按本地歌词目录读取的插件无需配置即可用），有逐字版权时写逐字歌词；很久没再用到的会自动清理，设置里也能一键全部清空。组件自己的 `%netease_lyric%` / `%netease_lyric_enhanced%` / `%netease_yrc%` 字段与歌词窗口照旧
 - **界面缩放**：默认跟随系统 DPI，也可以在设置里手动放大（100% / 125% / 150% / 175% / 200%），改完立即生效
+- **封面尺寸**：设置里可选 500 / 800 / 原图（默认 800），按需请求缩略图省内存；缩略图同时存一份到本地磁盘缓存，重启后不用重新获取；嵌入歌曲文件时始终用原图
+- **本地缓存**：播放时顺带把完整音频按「歌曲 ID + 音质」缓存到本地，下次直接读缓存；设置里可改缓存目录和容量上限（MB，0 = 不缓存），超出上限自动删除最久没听过的
 - 标题格式字段 `%netease_no%`：歌曲在歌单里的原始序号
 
 ## 截图

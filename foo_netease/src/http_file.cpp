@@ -4,10 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <string>
 
 #include "component_log.h"
+#include "song_cache.h"
+#include "win_utf8.h"
 
 namespace netease {
 
@@ -22,7 +26,17 @@ const uint64_t kForwardSkip = 512 * 1024;
 // 而我们自己发请求 100% 拿得到。
 class http_file : public file_readonly {
 public:
-	http_file(std::string url, CookieJar jar) : m_url(std::move(url)), m_jar(std::move(jar)) {}
+	http_file(std::string url, CookieJar jar, std::string cache_final = std::string())
+		: m_url(std::move(url)), m_jar(std::move(jar)), m_cache_final(std::move(cache_final)) {}
+
+	~http_file() {
+		// 没写完的缓存（中途停止 / 跳转放弃）直接丢掉 .part，不留垃圾。
+		if (m_cache_fp) { std::fclose(m_cache_fp); m_cache_fp = nullptr; }
+		if (!m_cache_part.empty()) {
+			_wremove(netease::to_wide(m_cache_part).c_str());
+			m_cache_part.clear();
+		}
+	}
 
 	t_size read(void * p_buffer, t_size p_bytes, abort_callback & p_abort) override {
 		std::lock_guard<std::mutex> lock(m_mutex);
@@ -73,6 +87,7 @@ public:
 			throw exception_io_data(("网易云音频流读取失败（@" + std::to_string(m_pos) + "）：" +
 				(m_last_error.empty() ? error : m_last_error)).c_str());
 		}
+		if (got > 0) tee_cache(p_buffer, static_cast<size_t>(got));
 		m_pos += static_cast<uint64_t>(got);
 		return static_cast<t_size>(got);
 	}
@@ -111,6 +126,62 @@ public:
 	bool is_remote() override { return true; }
 
 private:
+	// 把顺序读到的字节顺带写进缓存 .part。只在「从头、连续」时能成；
+	// 一旦向前跳转（或从非 0 开始读）就放弃这次缓存。读到末尾且长度对上时改名。
+	void tee_cache(const void * data, size_t bytes) {
+		if (m_cache_final.empty()) return;
+		if (!m_cache_fp) {
+			if (m_pos != 0) { abort_cache(); return; }
+			std::error_code ec;
+			std::filesystem::create_directories(
+				std::filesystem::path(netease::to_wide(netease_cache::songs_dir())), ec);
+			m_cache_part = m_cache_final + ".part";
+			FILE * fp = nullptr;
+			if (_wfopen_s(&fp, netease::to_wide(m_cache_part).c_str(), L"wb") != 0 || !fp) {
+				m_cache_part.clear();
+				m_cache_final.clear();
+				return;
+			}
+			m_cache_fp = fp;
+			m_cache_written = 0;
+		}
+		if (m_pos > m_cache_written) { abort_cache(); return; }
+		const uint64_t skip = m_cache_written - m_pos;
+		if (bytes > skip) {
+			const size_t n = bytes - static_cast<size_t>(skip);
+			if (std::fwrite(static_cast<const char *>(data) + skip, 1, n, m_cache_fp) != n) {
+				abort_cache();
+				return;
+			}
+			m_cache_written += n;
+		}
+		if (m_size > 0 && m_cache_written >= static_cast<uint64_t>(m_size)) finish_cache();
+	}
+
+	void finish_cache() {
+		if (m_cache_fp) { std::fclose(m_cache_fp); m_cache_fp = nullptr; }
+		if (!m_cache_part.empty() && !m_cache_final.empty()) {
+			if (::MoveFileExW(netease::to_wide(m_cache_part).c_str(),
+					netease::to_wide(m_cache_final).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+				netease_log::write("foo_netease [cache] 歌曲已缓存 → " + m_cache_final);
+				netease_cache::maintain_async();
+			} else {
+				_wremove(netease::to_wide(m_cache_part).c_str());
+			}
+			m_cache_part.clear();
+			m_cache_final.clear();
+		}
+	}
+
+	void abort_cache() {
+		if (m_cache_fp) { std::fclose(m_cache_fp); m_cache_fp = nullptr; }
+		if (!m_cache_part.empty()) {
+			_wremove(netease::to_wide(m_cache_part).c_str());
+			m_cache_part.clear();
+		}
+		m_cache_final.clear();
+	}
+
 	void note_error(const char * what) {
 		if (m_error_log < 2) {
 			++m_error_log;
@@ -186,12 +257,23 @@ private:
 	int m_read_log = 0;         // 已打过几次"解码器读取"
 	int m_error_log = 0;        // 已打过几次错误
 	bool m_open_logged = false; // 本文件对象是否已记录过连接信息
+
+	// 顺带写缓存（可选）
+	std::string m_cache_final;    // 目标路径；空 = 不缓存
+	std::string m_cache_part;     // 正在写的 .part
+	FILE * m_cache_fp = nullptr;
+	uint64_t m_cache_written = 0;
 };
 
 } // namespace
 
 service_ptr_t<file> open_http_stream(const std::string & url, const CookieJar & jar) {
 	return fb2k::service_new<http_file>(url, jar);
+}
+
+service_ptr_t<file> open_http_stream(const std::string & url, const CookieJar & jar,
+	const std::string & cache_final_path) {
+	return fb2k::service_new<http_file>(url, jar, cache_final_path);
 }
 
 } // namespace netease

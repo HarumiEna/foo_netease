@@ -21,6 +21,10 @@ namespace netease {
 
 // 返回一个只读、可 seek 的远端文件对象。
 service_ptr_t<file> open_http_stream(const std::string & url, const CookieJar & jar);
+// 带缓存：顺序读到的字节顺带写到 cache_final_path（先写 .part，读完整首且长度
+// 对得上再改名）。中途跳转/中断则放弃缓存，.part 会被删掉。
+service_ptr_t<file> open_http_stream(const std::string & url, const CookieJar & jar,
+	const std::string & cache_final_path);
 
 } // namespace netease
 

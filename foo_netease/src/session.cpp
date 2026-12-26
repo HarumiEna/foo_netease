@@ -19,6 +19,9 @@ const char * kCfgDownloadDir = "foo_netease.download_dir";   // 空 = 用默认�
 const char * kCfgAccount = "foo_netease.account";         // "uid|nickname"
 const char * kCfgCoverFollow = "foo_netease.cover_follow"; // "playing"/"focus"；其它值=面板自己决定
 const char * kCfgFollowCursor = "foo_netease.follow_cursor"; // "1"/"0"
+const char * kCfgCoverSize = "foo_netease.cover_size";     // "500"/"800"/"orig"
+const char * kCfgCacheDir = "foo_netease.cache_dir";       // 空 = 用默认目录
+const char * kCfgCacheLimit = "foo_netease.cache_limit_mb"; // MB；0 = 不缓存
 
 const int kPollIntervalMs = 2000;
 const int kPollTotalMs = 600000;   // 单次登录会话最长等待 10 分钟（换新码会重置计时）
@@ -183,6 +186,35 @@ void Session::set_follow_cursor(bool on) {
 	cfg_set(kCfgFollowCursor, on ? "1" : "0");
 }
 
+int Session::cover_size() const { return m_cover_size.load(); }
+
+void Session::set_cover_size(int px) {
+	const int v = (px == 500 || px == 800) ? px : 0;   // 其它值一律当原图
+	m_cover_size = v;
+	cfg_set(kCfgCoverSize, v == 0 ? "orig" : std::to_string(v));
+}
+
+std::string Session::cache_dir() const {
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return m_cache_dir;
+}
+
+void Session::set_cache_dir(const std::string & dir) {
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_cache_dir = dir;
+	}
+	cfg_set(kCfgCacheDir, dir);
+}
+
+int Session::cache_limit_mb() const { return m_cache_limit_mb.load(); }
+
+void Session::set_cache_limit_mb(int mb) {
+	const int v = mb < 0 ? 0 : (mb > 1024 * 1024 ? 1024 * 1024 : mb);
+	m_cache_limit_mb = v;
+	cfg_set(kCfgCacheLimit, std::to_string(v));
+}
+
 void Session::save_credentials() {
 	const std::string cookie = cookie_header();
 	if (cookie.empty()) return;
@@ -202,6 +234,17 @@ void Session::load_credentials() {
 	m_quality = cfg_get(kCfgQuality);
 	if (m_quality.empty()) m_quality = "exhigh";
 	m_download_dir = cfg_get(kCfgDownloadDir);
+	m_cache_dir = cfg_get(kCfgCacheDir);
+	{
+		const std::string cs = cfg_get(kCfgCoverSize);
+		m_cover_size = (cs == "orig") ? 0 : ((cs == "500") ? 500 : 800);
+	}
+	{
+		const std::string lim = cfg_get(kCfgCacheLimit);
+		int mb = 1024;
+		if (!lim.empty()) { try { mb = std::stoi(lim); } catch (...) { mb = 1024; } }
+		m_cache_limit_mb = mb < 0 ? 0 : mb;
+	}
 
 	// 封面跟随：默认“面板自己决定”（组件不干预）。只有显式存过 playing/focus 才代换，
 	// 这样列表里每行都还是自己那首的封面。

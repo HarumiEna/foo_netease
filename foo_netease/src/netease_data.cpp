@@ -23,6 +23,7 @@
 #include "component_log.h"
 #include "cover_cache.h"
 #include "win_utf8.h"
+#include "song_cache.h"
 #include "core/http.h"
 #include "core/json.h"
 #include "core/meta_cache.h"
@@ -381,8 +382,67 @@ struct LevelCacheEntry {
 std::unordered_map<int64_t, LevelCacheEntry> g_level_cache;
 const int64_t kLevelTtlOkMs = 30 * 60 * 1000;   // 查到了：半小时（会员状态可能变）
 const int64_t kLevelTtlFailMs = 30 * 1000;      // 没查到：半分钟就允许重试
+std::set<int64_t> g_level_inflight;             // 后台预取中的
+bool g_level_file_loaded = false;
 
 int64_t tick_ms() { return static_cast<int64_t>(::GetTickCount64()); }
+
+std::filesystem::path level_cache_file() {
+	return std::filesystem::path(netease::to_wide(netease_log::profile_dir())) / L"foo_netease_levels.tsv";
+}
+
+// 把「每首歌能切哪些档位」落盘（issue #3）：重启后右键菜单也能直接用缓存，不再同步联网。
+// 调用方需持 g_level_mutex。
+void load_level_cache_locked() {
+	if (g_level_file_loaded) return;
+	g_level_file_loaded = true;
+	try {
+		std::ifstream in(level_cache_file());
+		if (!in) return;
+		std::string line;
+		while (std::getline(in, line)) {
+			if (line.empty()) continue;
+			const size_t t1 = line.find('\t');
+			if (t1 == std::string::npos) continue;
+			const size_t t2 = line.find('\t', t1 + 1);
+			if (t2 == std::string::npos) continue;
+			int64_t id = 0;
+			try { id = std::stoll(line.substr(0, t1)); } catch (...) { continue; }
+			if (id <= 0) continue;
+			LevelCacheEntry e;
+			e.hidden = (line.substr(t1 + 1, t2 - t1 - 1) == "1");
+			e.top = line.substr(t2 + 1);
+			e.at_ms = tick_ms();   // 载入的缓存视为刚查过（30 分钟内有效）
+			g_level_cache[id] = e;
+		}
+	} catch (...) {
+	}
+}
+
+void save_level_cache() {
+	std::string text;
+	{
+		std::lock_guard<std::mutex> lock(g_level_mutex);
+		for (const auto & kv : g_level_cache) {
+			// 失败（没档位也没判隐藏）不落盘，免得把一次网络失败永久化。
+			if (!kv.second.hidden && kv.second.top.empty()) continue;
+			text += std::to_string(kv.first) + "\t" + (kv.second.hidden ? "1" : "0") + "\t" +
+				kv.second.top + "\n";
+		}
+	}
+	if (text.empty()) return;
+	try {
+		const std::filesystem::path p = level_cache_file();
+		const std::filesystem::path tmp = p.wstring() + L".tmp";
+		{
+			std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+			if (!out) return;
+			out.write(text.data(), static_cast<std::streamsize>(text.size()));
+		}
+		::MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING);
+	} catch (...) {
+	}
+}
 
 // top 档位名 → "从最低档到 top"的档位列表。表外的名字一律返回空。
 std::vector<std::string> levels_up_to(const std::string & top) {
@@ -402,6 +462,7 @@ std::vector<std::string> available_levels(int64_t song_id) {
 	if (song_id <= 0) return {};
 	{
 		std::lock_guard<std::mutex> lock(g_level_mutex);
+		load_level_cache_locked();
 		auto it = g_level_cache.find(song_id);
 		if (it != g_level_cache.end()) {
 			const bool known = it->second.hidden || !it->second.top.empty();
@@ -461,8 +522,53 @@ std::vector<std::string> available_levels(int64_t song_id) {
 		e.hidden = hidden;
 		e.at_ms = tick_ms();
 	}
+	if (!top.empty() || hidden) save_level_cache();
 	if (hidden) return {};
 	return levels_up_to(top);
+}
+
+bool cached_levels(int64_t song_id, std::vector<std::string> & out) {
+	out.clear();
+	if (song_id <= 0) return false;
+	std::lock_guard<std::mutex> lock(g_level_mutex);
+	load_level_cache_locked();
+	auto it = g_level_cache.find(song_id);
+	if (it == g_level_cache.end()) return false;
+	const bool known = it->second.hidden || !it->second.top.empty();
+	const int64_t ttl = known ? kLevelTtlOkMs : kLevelTtlFailMs;
+	if (tick_ms() - it->second.at_ms >= ttl) return false;
+	if (!it->second.hidden) out = levels_up_to(it->second.top);
+	return true;
+}
+
+void prefetch_levels_async(const std::vector<int64_t> & ids) {
+	std::vector<int64_t> todo;
+	{
+		std::lock_guard<std::mutex> lock(g_level_mutex);
+		load_level_cache_locked();
+		const int64_t now = tick_ms();
+		for (int64_t id : ids) {
+			if (id <= 0) continue;
+			auto it = g_level_cache.find(id);
+			if (it != g_level_cache.end()) {
+				const bool known = it->second.hidden || !it->second.top.empty();
+				const int64_t ttl = known ? kLevelTtlOkMs : kLevelTtlFailMs;
+				if (now - it->second.at_ms < ttl) continue;
+			}
+			if (g_level_inflight.insert(id).second) todo.push_back(id);
+		}
+	}
+	if (todo.empty()) return;
+	fb2k::splitTask([todo] {
+		for (int64_t id : todo) {
+			try {
+				available_levels(id);   // 内部会写缓存 + 落盘
+			} catch (...) {
+			}
+		}
+		std::lock_guard<std::mutex> lock(g_level_mutex);
+		for (int64_t id : todo) g_level_inflight.erase(id);
+	});
 }
 
 namespace {
@@ -2082,4 +2188,150 @@ void search_async(LivenessPtr alive, const std::string & keyword, int offset,
 }
 
 } // namespace netease_data
+
+// ============================================================================
+// 本地缓存（歌曲音频 + 封面缩略图）—— 声明见 song_cache.h
+// ============================================================================
+
+namespace netease_cache {
+
+namespace {
+
+std::string join2(const std::string & a, const std::string & b) {
+	if (a.empty()) return b;
+	if (a.back() == '\\' || a.back() == '/') return a + b;
+	return a + "\\" + b;
+}
+
+std::string sanitize_level(const std::string & level) {
+	std::string out;
+	for (char c : level) {
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_') {
+			out += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+		}
+	}
+	return out.empty() ? std::string("std") : out;
+}
+
+std::string sanitize_ext(const std::string & ext) {
+	std::string out;
+	for (char c : ext) {
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out += c;
+	}
+	return out.empty() ? std::string("audio") : out;
+}
+
+std::atomic<bool> g_maint_running{ false };
+
+} // namespace
+
+std::string root_dir() {
+	const std::string configured = netease::Session::instance().cache_dir();
+	if (!configured.empty()) return configured;
+	const std::string profile = netease_log::profile_dir();
+	return join2(profile.empty() ? std::string(".") : profile, "foo_netease_cache");
+}
+
+std::string songs_dir() { return join2(root_dir(), "songs"); }
+std::string covers_dir() { return join2(root_dir(), "covers"); }
+
+std::string find_song(int64_t id, const std::string & level) {
+	if (id <= 0 || root_dir().empty()) return std::string();
+	const std::string prefix = std::to_string(id) + "_" + sanitize_level(level) + ".";
+	std::error_code ec;
+	const std::filesystem::path dir(netease::to_wide(songs_dir()));
+	std::filesystem::directory_iterator it(dir, ec), end;
+	if (ec) return std::string();
+	for (; it != end; it.increment(ec)) {
+		if (ec) break;
+		const std::string name = netease::to_utf8(it->path().filename().wstring());
+		if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
+			return netease::to_utf8(it->path().wstring());
+		}
+	}
+	return std::string();
+}
+
+std::string song_path(int64_t id, const std::string & level, const std::string & ext) {
+	return join2(songs_dir(), std::to_string(id) + "_" + sanitize_level(level) + "." + sanitize_ext(ext));
+}
+
+std::string cover_path(int64_t id, int px) {
+	return join2(covers_dir(), std::to_string(id) + "_" +
+		(px > 0 ? std::to_string(px) : std::string("orig")) + ".img");
+}
+
+void touch(const std::string & path) {
+	if (path.empty()) return;
+	std::error_code ec;
+	std::filesystem::last_write_time(std::filesystem::path(netease::to_wide(path)),
+		std::filesystem::file_time_type::clock::now(), ec);
+}
+
+void maintain() {
+	const int limit_mb = netease::Session::instance().cache_limit_mb();
+	if (limit_mb <= 0) return;
+	const uint64_t limit = static_cast<uint64_t>(limit_mb) * 1024ULL * 1024ULL;
+	std::error_code ec;
+	const std::filesystem::path root(netease::to_wide(root_dir()));
+	if (!std::filesystem::exists(root, ec) || ec) return;
+
+	struct Item { std::filesystem::path path; uint64_t size; std::filesystem::file_time_type mtime; };
+	std::vector<Item> files;
+	uint64_t total = 0;
+	const auto now = std::filesystem::file_time_type::clock::now();
+	std::filesystem::recursive_directory_iterator it(root, ec), end;
+	for (; it != end; it.increment(ec)) {
+		if (ec) break;
+		std::error_code ec2;
+		if (!it->is_regular_file(ec2) || ec2) continue;
+		const auto sz = it->file_size(ec2);
+		if (ec2) continue;
+		const auto mt = it->last_write_time(ec2);
+		if (ec2) continue;
+		const std::wstring name = it->path().filename().wstring();
+		if (name.size() >= 5 && name.compare(name.size() - 5, 5, L".part") == 0) {
+			// 陈旧 .part（超过 1 小时）直接删掉，避免异常退出留下的垃圾占空间。
+			if ((now - mt) > std::chrono::hours(1)) {
+				std::error_code ec3;
+				std::filesystem::remove(it->path(), ec3);
+			}
+			continue;
+		}
+		files.push_back({ it->path(), static_cast<uint64_t>(sz), mt });
+		total += static_cast<uint64_t>(sz);
+	}
+	if (total <= limit) return;
+	std::sort(files.begin(), files.end(),
+		[](const Item & a, const Item & b) { return a.mtime < b.mtime; });
+	size_t removed = 0;
+	for (const Item & f : files) {
+		if (total <= limit) break;
+		std::error_code ec3;
+		std::filesystem::remove(f.path, ec3);
+		if (!ec3) {
+			total -= f.size;
+			++removed;
+		}
+	}
+	if (removed > 0) {
+		netease_log::write("foo_netease: 缓存清理 —— 删除 " + std::to_string(removed) +
+			" 个最久未访问的文件，剩余 " + std::to_string(total / (1024 * 1024)) + " MB（上限 " +
+			std::to_string(limit_mb) + " MB）");
+	}
+}
+
+void maintain_async() {
+	if (g_maint_running.exchange(true)) return;
+	fb2k::splitTask([] {
+		try {
+			maintain();
+		} catch (...) {
+		}
+		g_maint_running.store(false);
+	});
+}
+
+} // namespace netease_cache
 

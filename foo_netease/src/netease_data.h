@@ -64,6 +64,11 @@ size_t queue_tracks_next(const std::vector<netease::TrackInfo> & tracks);
 //  · 云盘上传的曲子 —— 服务端忽略请求的档位，试最低档也会回云端原文件，
 //    切档位没有任何效果，所以也隐藏。
 std::vector<std::string> available_levels(int64_t song_id);
+// 只查进程内/磁盘缓存，**不联网**：右键菜单构建时用，避免同步请求卡住界面。
+// 返回 false 表示没有可用缓存（调用方可以触发 prefetch_levels_async 后先不显示该项）。
+bool cached_levels(int64_t song_id, std::vector<std::string> & out);
+// 后台预取这些曲目的可切换档位（同一首不会重复排）。
+void prefetch_levels_async(const std::vector<int64_t> & ids);
 
 // 换音质要重新打开这一条（直链是按档位签的，换档就得换链），起点得保住：
 // 记下「路径 → 秒数」，等这条真的开始播时再跳回去（见 radio_callback）。

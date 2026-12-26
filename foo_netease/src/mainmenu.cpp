@@ -136,20 +136,34 @@ std::vector<std::string> shared_levels(metadb_handle_list_cref data) {
 			if (++netease_count > 16) return {};
 		}
 	}
-	int top = -1;
-	bool any = false;
+	// 构建右键菜单时**绝不联网**（issue #3）：只用已经缓存过的档位；
+	// 没缓存的曲目丢给后台预取，这次先不显示「切换音质」，下次右键就有。
+	std::vector<int64_t> ids;
+	std::vector<int64_t> missing;
+	std::set<int64_t> seen;
 	for (t_size i = 0; i < data.get_count(); ++i) {
 		int64_t id = 0;
 		std::string query;
 		if (!split_song_path(data[i]->get_path(), id, query)) continue;   // 不是网易云的曲目
-		const std::vector<std::string> avail = netease_data::available_levels(id);
-		if (avail.empty()) return {};   // 有一首查不到就整项不显示 —— 宁可不给，也不给错的
+		if (seen.insert(id).second) ids.push_back(id);
+	}
+	int top = -1;
+	for (int64_t id : ids) {
+		std::vector<std::string> avail;
+		if (!netease_data::cached_levels(id, avail)) {
+			missing.push_back(id);
+			continue;
+		}
+		if (avail.empty()) return {};   // 已知不可切换（云盘 / 无权限）
 		const int one = level_index(avail.back());
 		if (one < 0) return {};
 		if (top < 0 || one < top) top = one;
-		any = true;
 	}
-	if (!any || top < 0) return {};
+	if (!missing.empty()) {
+		netease_data::prefetch_levels_async(missing);
+		return {};   // 后台查完，下次右键立刻能看到
+	}
+	if (ids.empty() || top < 0) return {};
 	std::vector<std::string> out;
 	for (int i = 0; i <= top; ++i) out.push_back(netease::kQualityOptions[i].level);
 	return out;
@@ -448,12 +462,6 @@ class playlist_manager_recheck_leaf : public contextmenu_item_node_root_leaf {
 public:
 	bool get_display_data(pfc::string_base & out, unsigned & flags,
 		metadb_handle_list_cref data, const GUID & caller) override {
-		// 诊断：看看原版播放列表管理器调用时 caller 到底是什么、data 有几条。
-		static std::atomic<int> logged{ 0 };
-		if (logged.fetch_add(1) < 6) {
-			netease_log::write("foo_netease [ctx] 查询重查项：caller=" +
-				std::string(pfc::print_guid(caller)) + " data=" + std::to_string(data.get_count()));
-		}
 		// 实测：右键歌单（播放列表）时 caller 是**空 GUID**、data 是整张歌单的条目；
 		// 歌曲右键则是 caller_active_playlist_selection。所以这里只对
 		// caller_playlist_manager 或空 caller 显示 —— 歌曲右键里不会出现。

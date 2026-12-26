@@ -79,6 +79,16 @@ public:
 	int cover_follow_mode() const;
 	void set_cover_follow_mode(int mode);
 
+	// --- 封面请求尺寸：0 = 原图，其它 = 边长像素（默认 800） ---
+	int cover_size() const;
+	void set_cover_size(int px);
+
+	// --- 缓存目录（空 = 用默认：<profile>\foo_netease_cache）与容量上限（MB；0 = 不缓存） ---
+	std::string cache_dir() const;
+	void set_cache_dir(const std::string & dir);
+	int cache_limit_mb() const;
+	void set_cache_limit_mb(int mb);
+
 	// --- 播放列表光标是否跟随正在播放（默认关，见 netease_data.h 的说明） ---
 	bool follow_cursor() const;
 	void set_follow_cursor(bool on);
@@ -113,6 +123,8 @@ private:
 
 	std::atomic<LoginState> m_state{ LoginState::NotLoggedIn };
 	std::atomic<int> m_cover_follow{ 0 };        // 封面跟随：0=面板自己决定，1=正在播放，2=选中项
+	std::atomic<int> m_cover_size{ 800 };        // 封面请求边长像素；0 = 原图
+	std::atomic<int> m_cache_limit_mb{ 1024 };   // 缓存容量上限（MB）；0 = 不缓存
 	std::atomic<bool> m_follow_cursor{ false };  // 列表光标跟随正在播放
 	std::atomic<uint64_t> m_generation{ 0 };
 	std::atomic<bool> m_shutting_down{ false };
@@ -124,6 +136,7 @@ private:
 	AccountInfo m_account;
 	std::string m_quality;
 	std::string m_download_dir;
+	std::string m_cache_dir;
 
 	std::thread m_worker;                // 只保留最后一个工作线程，join 在 shutdown
 

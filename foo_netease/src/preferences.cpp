@@ -6,6 +6,8 @@
 #include <helpers/DarkMode.h>
 
 #include "component_log.h"
+#include "cover_cache.h"
+#include "song_cache.h"
 #include "lyric_store.h"
 #include "netease_data.h"
 #include "core/api.h"
@@ -59,6 +61,10 @@ public:
 		COMMAND_HANDLER_EX(IDC_NETEASE_PANEL_BTN, BN_CLICKED, OnPanel)
 		COMMAND_HANDLER_EX(IDC_NETEASE_FOLLOW_CURSOR, BN_CLICKED, OnFollowCursor)
 		COMMAND_HANDLER_EX(IDC_NETEASE_COVER, CBN_SELCHANGE, OnCoverChanged)
+		COMMAND_HANDLER_EX(IDC_NETEASE_COVER_SIZE, CBN_SELCHANGE, OnCoverSizeChanged)
+		COMMAND_HANDLER_EX(IDC_NETEASE_CACHE_BROWSE, BN_CLICKED, OnCacheBrowse)
+		COMMAND_HANDLER_EX(IDC_NETEASE_CACHE_DIR, EN_KILLFOCUS, OnCacheDirChanged)
+		COMMAND_HANDLER_EX(IDC_NETEASE_CACHE_LIMIT, EN_KILLFOCUS, OnCacheLimitChanged)
 		COMMAND_HANDLER_EX(IDC_NETEASE_QUALITY, CBN_SELCHANGE, OnQualityChanged)
 		COMMAND_HANDLER_EX(IDC_NETEASE_SCALE, CBN_SELCHANGE, OnScaleChanged)
 		COMMAND_HANDLER_EX(IDC_NETEASE_DL_BROWSE, BN_CLICKED, OnDownloadBrowse)
@@ -80,11 +86,7 @@ private:
 		SetDlgItemText(IDC_NETEASE_DL_LBL, netease::to_wide("保存位置：").c_str());
 		SetDlgItemText(IDC_NETEASE_DL_BROWSE, netease::to_wide("浏览…").c_str());
 		SetDlgItemText(IDC_NETEASE_DL_OPEN, netease::to_wide("打开文件夹").c_str());
-		SetDlgItemText(IDC_NETEASE_DL_HINT, netease::to_wide(
-			"右键播放列表的歌 →「下载」，存成「歌手 - 标题.格式」。").c_str());
 		SetDlgItemText(IDC_NETEASE_DL_DIR, netease::to_wide(netease_data::download_dir()).c_str());
-		SetDlgItemText(IDC_NETEASE_HINT, netease::to_wide(
-			"「面板自己决定」：组件不干预，列表每行显示那首歌自己的封面。").c_str());
 		SetDlgItemText(IDC_NETEASE_LOGIN_BTN, netease::to_wide("扫码登录").c_str());
 		SetDlgItemText(IDC_NETEASE_BROWSE_BTN, netease::to_wide("浏览歌单").c_str());
 		SetDlgItemText(IDC_NETEASE_LOGOUT_BTN, netease::to_wide("登出").c_str());
@@ -100,6 +102,30 @@ private:
 		}
 		::SendMessageW(coverBox, CB_SETCURSEL,
 			netease::Session::instance().cover_follow_mode(), 0);
+
+		// 封面尺寸：500 / 800 / 原图（默认 800，issue #5）
+		SetDlgItemText(IDC_NETEASE_COVER_SIZE_LBL, netease::to_wide("封面尺寸：").c_str());
+		const HWND coverSizeBox = ::GetDlgItem(m_hWnd, IDC_NETEASE_COVER_SIZE);
+		const wchar_t * kCoverSizes[3] = { L"500 × 500", L"800 × 800", L"原图" };
+		for (int i = 0; i < 3; ++i) {
+			::SendMessageW(coverSizeBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kCoverSizes[i]));
+		}
+		{
+			const int cur = netease::Session::instance().cover_size();
+			const int sel = (cur == 500) ? 0 : (cur == 0 ? 2 : 1);
+			::SendMessageW(coverSizeBox, CB_SETCURSEL, sel, 0);
+		}
+
+		// 缓存目录 / 容量上限
+		SetDlgItemText(IDC_NETEASE_SEC_CACHE, netease::to_wide("缓存").c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_DIR_LBL, netease::to_wide("缓存目录：").c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_BROWSE, netease::to_wide("浏览…").c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT_LBL, netease::to_wide("上限：").c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT_UNIT,
+			netease::to_wide("MB（0 = 不缓存）").c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_DIR, netease::to_wide(netease_cache::root_dir()).c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT,
+			std::to_wstring(netease::Session::instance().cache_limit_mb()).c_str());
 
 		::SetDlgItemTextW(m_hWnd, IDC_NETEASE_FOLLOW_CURSOR,
 			netease::to_wide("列表光标跟随正在播放").c_str());
@@ -190,6 +216,54 @@ private:
 		netease::Session::instance().set_cover_follow_mode(index);
 		log_line(std::string("foo_netease: 封面跟随 = ") +
 			(index == 1 ? "正在播放" : (index == 2 ? "选中项" : "面板自己决定")));
+	}
+
+	// 封面请求尺寸：500 / 800 / 原图（0）。改了立刻清掉内存里的旧尺寸封面。
+	void OnCoverSizeChanged(UINT, int, CWindow) {
+		const int index = static_cast<int>(::SendMessageW(
+			::GetDlgItem(m_hWnd, IDC_NETEASE_COVER_SIZE), CB_GETCURSEL, 0, 0));
+		const int px = (index == 0) ? 500 : (index == 2 ? 0 : 800);
+		netease::Session::instance().set_cover_size(px);
+		netease_cover::clear();
+		log_line("foo_netease: 封面尺寸 = " +
+			(px == 0 ? std::string("原图") : (std::to_string(px) + "x" + std::to_string(px))));
+	}
+
+	// 「缓存」分区：目录（浏览 / 手输）与容量上限（MB；0 = 不缓存）。
+	void OnCacheBrowse(UINT, int, CWindow) {
+		pfc::string8 chosen;
+		if (!uBrowseForFolder(m_hWnd, "选择缓存目录", chosen)) return;
+		netease::Session::instance().set_cache_dir(std::string(chosen.get_ptr()));
+		SetDlgItemText(IDC_NETEASE_CACHE_DIR, netease::to_wide(netease_cache::root_dir()).c_str());
+		netease_cache::maintain_async();
+		log_line("foo_netease: 缓存目录 = " + netease_cache::root_dir());
+	}
+
+	void OnCacheDirChanged(UINT, int, CWindow) {
+		wchar_t buffer[1024] = {};
+		::GetDlgItemTextW(m_hWnd, IDC_NETEASE_CACHE_DIR, buffer, 1024);
+		std::string dir = netease::to_utf8(buffer);
+		while (!dir.empty() && (dir[0] == ' ' || dir[0] == '\t')) dir.erase(0, 1);
+		while (!dir.empty() && (dir[dir.size() - 1] == ' ' || dir[dir.size() - 1] == '\t')) {
+			dir.erase(dir.size() - 1);
+		}
+		netease::Session::instance().set_cache_dir(dir);
+		log_line("foo_netease: 缓存目录 = " + netease_cache::root_dir());
+	}
+
+	void OnCacheLimitChanged(UINT, int, CWindow) {
+		wchar_t buffer[64] = {};
+		::GetDlgItemTextW(m_hWnd, IDC_NETEASE_CACHE_LIMIT, buffer, 64);
+		int mb = 1024;
+		const std::string text = netease::to_utf8(buffer);
+		if (!text.empty()) {
+			try { mb = std::stoi(text); } catch (...) { mb = 1024; }
+		}
+		if (mb < 0) mb = 0;
+		netease::Session::instance().set_cache_limit_mb(mb);
+		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT, std::to_wstring(mb).c_str());
+		netease_cache::maintain_async();
+		log_line("foo_netease: 缓存上限 = " + std::to_string(mb) + " MB");
 	}
 
 	void OnPanel(UINT, int, CWindow) {

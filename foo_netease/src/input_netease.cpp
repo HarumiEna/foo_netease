@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <atomic>
 #include <mutex>
@@ -17,7 +18,9 @@
 #include "http_file.h"
 #include "lyric_store.h"
 #include "netease_data.h"
+#include "song_cache.h"
 #include "session.h"
+#include "win_utf8.h"
 
 // 输入组件：接管 netease:// 路径。
 //
@@ -276,7 +279,8 @@ std::string strip_query(const std::string & url) {
 // 解析 CDN 直链。失败时把原因写进 error 并写日志——因为最终会被 foobar2000
 // 显示成"无法打开"，用户需要能看出到底是无版权、要会员还是网络问题。
 bool resolve_cdn_url(int64_t id, const std::string & level_hint, std::string & url,
-	std::string & out_type, std::string & error, abort_callback & abort) {
+	std::string & out_type, std::string & error, abort_callback & abort,
+	std::string * out_level = nullptr, bool * out_trial = nullptr) {
 	netease::CookieJar jar;
 	std::unique_ptr<netease::NeteaseApi> holder;
 	make_api(jar, holder, abort);
@@ -286,6 +290,8 @@ bool resolve_cdn_url(int64_t id, const std::string & level_hint, std::string & u
 	if (!info.url.empty()) {
 		url = info.url;
 		out_type = info.type;
+		if (out_level) *out_level = info.level;
+		if (out_trial) *out_trial = info.has_free_trial;
 		// 直链带时效签名，把有效期记下来便于排查（实测 expi=1200 秒）。
 		netease_log::write("foo_netease: 直链解析成功 id=" + std::to_string(id) +
 			" 档位=" + info.level + " 码率=" + std::to_string(info.br) +
@@ -359,15 +365,59 @@ public:
 				}
 			}
 
+			// ---- 本地歌曲缓存（issue #4）----
+			// 按「歌曲 ID + 音质」找：命中就直接读缓存文件，不再请求直链、不再拉流。
+			const std::string want_level = level.empty()
+				? netease::Session::instance().quality() : level;
+			auto play_cached = [&](const std::string & cached_path) -> bool {
+				if (cached_path.empty()) return false;
+				try {
+					service_ptr_t<file> cached_file;
+					filesystem::g_open(cached_file, cached_path.c_str(),
+						filesystem::open_mode_read, p_abort);
+					input_entry::g_open_for_decoding(m_decoder, cached_file,
+						cached_path.c_str(), p_abort);
+					netease_cache::touch(cached_path);   // LRU：更新访问时间
+					netease_log::write("foo_netease [input] 命中歌曲缓存 id=" + std::to_string(id) +
+						" → " + cached_path);
+					netease_data::set_now_playing_path(std::string(m_path.c_str()));
+					netease_cover::prefetch_async(id);
+					netease_lyric::ensure_async(id, std::string(m_path));
+					return true;
+				} catch (const std::exception & ex) {
+					// 缓存文件坏了（断电 / 磁盘问题）：删掉它，回退在线流重新拉。
+					netease_log::write(std::string("foo_netease [input] 缓存文件不可用，删掉重取：") + ex.what());
+					std::error_code ec;
+					std::filesystem::remove(std::filesystem::path(netease::to_wide(cached_path)), ec);
+					return false;
+				}
+			};
+			if (play_cached(netease_cache::find_song(id, want_level))) return;
+
 			std::string url, format_type, error;
-			if (!resolve_cdn_url(id, level, url, format_type, error, p_abort)) {
+			std::string actual_level;
+			bool trial = false;
+			if (!resolve_cdn_url(id, level, url, format_type, error, p_abort,
+					&actual_level, &trial)) {
 				throw exception_io_data(error.c_str());
 			}
+			// 解析结果可能降档：再按**实际档位**找一次缓存（之前播过同档位）。
+			if (!actual_level.empty() && play_cached(netease_cache::find_song(id, actual_level))) return;
+
 			// 关键一步：把**我们自己的 file** 作为 p_filehint 传进去，数据就不再走
 			// foobar2000 内置的下载路径（那条路在云盘 / Hi-Res 上拿不到数据）。
 			netease::CookieJar stream_jar;
 			stream_jar.deserialize(netease::Session::instance().cookie_header());
-			service_ptr_t<file> stream = netease::open_http_stream(url, stream_jar);
+			// 播放的同时顺带把完整音频写进缓存（issue #4）。试听片段不缓存；
+			// 缓存上限设成 0 等于关闭缓存。
+			std::string cache_target;
+			if (!trial && netease::Session::instance().cache_limit_mb() > 0) {
+				const std::string use_level = actual_level.empty() ? want_level : actual_level;
+				cache_target = netease_cache::song_path(id, use_level, normalize_extension(format_type));
+			}
+			service_ptr_t<file> stream = cache_target.empty()
+				? netease::open_http_stream(url, stream_jar)
+				: netease::open_http_stream(url, stream_jar, cache_target);
 
 			// 歌词：播放时后台预取一份，供 %netease_lyric% 与歌词窗口直接读缓存。
 			// 只在这里触发（而不是 get_info）——get_info 会被播放列表批量调用，
