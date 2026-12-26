@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -215,6 +216,7 @@ struct Job {
 };
 
 std::mutex g_mu;
+std::condition_variable g_cv;
 std::deque<Job> g_queue;
 bool g_running = false;
 
@@ -223,7 +225,7 @@ void worker() {
 		Job job;
 		{
 			std::lock_guard<std::mutex> lock(g_mu);
-			if (g_queue.empty()) { g_running = false; return; }
+			if (g_queue.empty()) { g_running = false; g_cv.notify_all(); return; }
 			job = std::move(g_queue.front());
 			g_queue.pop_front();
 		}
@@ -245,6 +247,10 @@ void worker() {
 				" level=" + job.level + " bitrate=" + std::to_string(job.bitrate));
 		}
 
+		if (const char * stall = std::getenv("FOO_NETEASE_SCROBBLE_STALL_MS")) {
+			const int ms = std::atoi(stall);
+			if (ms > 0) ::Sleep(static_cast<DWORD>(ms));
+		}
 		const bool ok_start = send_log(c, "startplay", base);
 		const bool ok_play = send_log(c, "play", play);
 		if (ok_start && ok_play) {
@@ -289,6 +295,12 @@ void report_played(int64_t song_id, const std::string & level, int bitrate_kbps,
 size_t pending() {
 	std::lock_guard<std::mutex> lock(g_mu);
 	return g_queue.size();
+}
+
+void wait_idle(int timeout_ms) {
+	std::unique_lock<std::mutex> lock(g_mu);
+	g_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0),
+		[] { return !g_running && g_queue.empty(); });
 }
 
 } // namespace netease_scrobble

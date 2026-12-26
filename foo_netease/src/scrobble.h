@@ -25,5 +25,8 @@ void report_played(int64_t song_id, const std::string & level, int bitrate_kbps,
 // 队列中还没发完的条数（诊断用）。
 size_t pending();
 
+// 等待上报队列发完（最多等 timeout_ms 毫秒）。退出软件前调用，避免最后一条被进程退出截断。
+void wait_idle(int timeout_ms);
+
 } // namespace netease_scrobble
 

@@ -1908,6 +1908,7 @@ void download_one(int64_t id, std::string level) {
 		netease::HttpResult cover_result = netease::http_get(meta.cover_url, jar, cover_options);
 		if (cover_result.ok) cover = cover_result.response.body;
 	}
+	if (!cover.empty()) netease_cover::put_original(id, cover);   // 下载的封面也进本地缓存，之后封面请求不再联网
 	embed_metadata(id, target, meta, lyric, cover);
 
 	const int mb = static_cast<int>(written / (1024 * 1024));

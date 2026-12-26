@@ -51,6 +51,8 @@ VALIDATE_COMPONENT_FILENAME("foo_netease.dll");
 //
 // 意义：重启 foobar2000 后，之前看过的歌单不用再等一轮网络请求才能显示标题/歌手，
 // 播放列表加载也更快。文件是「每行一个 JSON 对象」，出问题可以直接看。
+namespace netease_playback { void flush_on_quit(int timeout_ms); }
+
 namespace {
 
 
@@ -99,6 +101,14 @@ public:
 
 	}
 	void on_quit() override {
+		// 先藏主窗口：后续同步上报在断网/慢网时可能等最多 5 秒，用户点关闭后窗口应立即消失，
+		// 不让人感到卡顿；上报完成或超时后进程才真正退出。
+		if (HWND wnd = core_api::get_main_window()) {
+			::ShowWindow(wnd, SW_HIDE);
+		}
+		// 如果正在播放/暂停，先把当前这首同步到账号最近播放，并等发送队列完成（最多 5 秒）。
+		// 必须放在关会话 / 关日志之前，否则票据拿不到、日志也会丢。
+		netease_playback::flush_on_quit(5000);
 		netease_ui::theme_watch_stop();
 		netease_data::playlist_source_shutdown();
 		netease_app::save_meta_cache();

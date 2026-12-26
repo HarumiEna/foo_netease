@@ -394,7 +394,6 @@ public:
 			};
 			const bool cache_enabled = netease::Session::instance().cache_limit_mb() > 0;
 			if (cache_enabled && play_cached(netease_cache::find_song(id, want_level))) return;
-
 			std::string url, format_type, error;
 			std::string actual_level;
 			bool trial = false;

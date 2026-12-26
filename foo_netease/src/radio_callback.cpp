@@ -20,76 +20,77 @@
 
 namespace {
 
+// ---- 账号「最近播放」同步：跟踪当前这首的播放/暂停/时长 ----
+
+struct PlaySession {
+	bool active = false;
+	bool started = false;
+	bool paused = false;
+	int64_t id = 0;
+	std::string level;
+	int bitrate = 320;
+	int64_t duration = 0;
+	uint64_t start_tick = 0;
+	uint64_t pause_mark = 0;
+	uint64_t paused_ms = 0;
+	int64_t last_position = 0;
+};
+
+PlaySession g_sess;
+
+uint64_t tick_ms() { return static_cast<uint64_t>(GetTickCount64()); }
+
+std::string level_from_query(const char * query) {
+	if (!query) return std::string("exhigh");
+	const std::string q(query);
+	const size_t pos = q.find("level=");
+	if (pos == std::string::npos) return std::string("exhigh");
+	const size_t end = q.find('&', pos + 6);
+	const std::string v = q.substr(pos + 6, end == std::string::npos ? std::string::npos : end - pos - 6);
+	return v.empty() ? std::string("exhigh") : v;
+}
+
+int bitrate_for_level(const std::string & level) {
+	if (level == "standard") return 128;
+	if (level == "higher") return 192;
+	if (level == "exhigh") return 320;
+	if (level == "lossless") return 999;
+	if (level == "hires") return 1999;
+	if (level == "jyeffect" || level == "sky" || level == "jymaster") return 999;
+	return 320;
+}
+
+void begin_play_session(int64_t id, const std::string & level, int64_t duration) {
+	g_sess = PlaySession();
+	g_sess.active = true;
+	g_sess.id = id;
+	g_sess.level = level;
+	g_sess.bitrate = bitrate_for_level(level);
+	g_sess.duration = duration;
+	g_sess.start_tick = tick_ms();
+}
+
+void finish_play_session(bool natural_end) {
+	if (!g_sess.active) return;
+	if (g_sess.started) {
+		const uint64_t now = tick_ms();
+		const uint64_t elapsed = now > g_sess.start_tick ? now - g_sess.start_tick : 0;
+		uint64_t paused = g_sess.paused_ms;
+		if (g_sess.paused && now > g_sess.pause_mark) paused += now - g_sess.pause_mark;
+		int64_t played = (elapsed > paused) ? static_cast<int64_t>((elapsed - paused) / 1000) : 0;
+		if (played < 1) played = g_sess.last_position;
+		if (played < 0) played = 0;
+		netease_scrobble::report_played(g_sess.id, g_sess.level, g_sess.bitrate, g_sess.duration,
+			played, natural_end ? "playend" : "ui");
+	}
+	g_sess = PlaySession();
+}
+
 class fm_radio_callback : public play_callback_static {
 public:
 	unsigned get_flags() override {
 		return flag_on_playback_new_track | flag_on_playback_stop |
 			flag_on_playback_pause | flag_on_playback_time;
-	}
-
-	// ---- 账号「最近播放」同步（NCBL：开始 _plv、结束 _pld）----
-	struct PlaySession {
-		bool active = false;
-		bool started = false;
-		bool paused = false;
-		int64_t id = 0;
-		std::string level;
-		int bitrate = 320;
-		int64_t duration = 0;
-		uint64_t start_tick = 0;
-		uint64_t pause_mark = 0;
-		uint64_t paused_ms = 0;
-		int64_t last_position = 0;
-	} m_sess;
-
-	static uint64_t tick_ms() { return static_cast<uint64_t>(GetTickCount64()); }
-
-	static std::string level_from_query(const char * query) {
-		if (!query) return std::string("exhigh");
-		const std::string q(query);
-		const size_t pos = q.find("level=");
-		if (pos == std::string::npos) return std::string("exhigh");
-		const size_t end = q.find('&', pos + 6);
-		const std::string v = q.substr(pos + 6, end == std::string::npos ? std::string::npos : end - pos - 6);
-		return v.empty() ? std::string("exhigh") : v;
-	}
-
-	static int bitrate_for_level(const std::string & level) {
-		if (level == "standard") return 128;
-		if (level == "higher") return 192;
-		if (level == "exhigh") return 320;
-		if (level == "lossless") return 999;
-		if (level == "hires") return 1999;
-		if (level == "jyeffect" || level == "sky" || level == "jymaster") return 999;
-		return 320;
-	}
-
-	void begin_play_session(metadb_handle_ptr const & track, int64_t id, const std::string & level,
-		int64_t duration) {
-		m_sess = PlaySession();
-		m_sess.active = true;
-		m_sess.id = id;
-		m_sess.level = level;
-		m_sess.bitrate = bitrate_for_level(level);
-		m_sess.duration = duration;
-		m_sess.start_tick = tick_ms();
-		(void)track;
-	}
-
-	void finish_play_session(bool natural_end) {
-		if (!m_sess.active) return;
-		if (m_sess.started) {
-			const uint64_t now = tick_ms();
-			const uint64_t elapsed = now > m_sess.start_tick ? now - m_sess.start_tick : 0;
-			uint64_t paused = m_sess.paused_ms;
-			if (m_sess.paused && now > m_sess.pause_mark) paused += now - m_sess.pause_mark;
-			int64_t played = (elapsed > paused) ? static_cast<int64_t>((elapsed - paused) / 1000) : 0;
-			if (played < 1) played = m_sess.last_position;
-			if (played < 0) played = 0;
-			netease_scrobble::report_played(m_sess.id, m_sess.level, m_sess.bitrate, m_sess.duration,
-				played, natural_end ? "playend" : "ui");
-		}
-		m_sess = PlaySession();
 	}
 
 	void on_playback_new_track(metadb_handle_ptr p_track) override {
@@ -146,7 +147,7 @@ public:
 							duration = cached.duration_ms / 1000;
 						}
 					}
-					begin_play_session(p_track, id, level, duration);
+					begin_play_session(id, level, duration);
 				}
 			} else if (is_local_file) {
 				// 只有 foobar2000 认得的音频文件才记：用户把 .fb2k-component / .txt 之类
@@ -205,14 +206,14 @@ public:
 	void on_playback_seek(double) override {}
 
 	void on_playback_pause(bool paused) override {
-		if (!m_sess.active) return;
+		if (!g_sess.active) return;
 		const uint64_t now = tick_ms();
 		if (paused) {
-			if (!m_sess.paused) { m_sess.paused = true; m_sess.pause_mark = now; }
-		} else if (m_sess.paused) {
-			if (now > m_sess.pause_mark) m_sess.paused_ms += now - m_sess.pause_mark;
-			m_sess.paused = false;
-			m_sess.pause_mark = 0;
+			if (!g_sess.paused) { g_sess.paused = true; g_sess.pause_mark = now; }
+		} else if (g_sess.paused) {
+			if (now > g_sess.pause_mark) g_sess.paused_ms += now - g_sess.pause_mark;
+			g_sess.paused = false;
+			g_sess.pause_mark = 0;
 		}
 	}
 
@@ -221,10 +222,10 @@ public:
 	void on_playback_dynamic_info_track(const file_info &) override {}
 
 	void on_playback_time(double t) override {
-		if (!m_sess.active) return;
-		if (t > m_sess.last_position) m_sess.last_position = static_cast<int64_t>(t);
-		if (!m_sess.started && t >= 1.0) {
-			m_sess.started = true;   // 真正出声满 1 秒才算一次播放；结束/切走时再上报
+		if (!g_sess.active) return;
+		if (t > g_sess.last_position) g_sess.last_position = static_cast<int64_t>(t);
+		if (!g_sess.started && t >= 1.0) {
+			g_sess.started = true;   // 真正出声满 1 秒才算一次播放；结束/切走时再上报
 		}
 	}
 	void on_volume_change(float) override {}
@@ -232,5 +233,17 @@ public:
 
 play_callback_static_factory_t<fm_radio_callback> g_fm_radio_callback;
 
+
+
 } // namespace
+
+namespace netease_playback {
+
+// 退出 foobar2000 前调用：如果正在播放或暂停，把当前这首补报一次（end=ui），并等发送队列完成。
+void flush_on_quit(int timeout_ms) {
+	finish_play_session(false);
+	netease_scrobble::wait_idle(timeout_ms);
+}
+
+} // namespace netease_playback
 

@@ -129,6 +129,7 @@ public:
 			m_bytes.clear();
 			m_cached = false;
 		}
+		if (m_url.empty()) m_url = cover_url_for(id, p_abort);
 		if (m_url.empty()) throw exception_album_art_not_found();
 		p_abort.check();
 		if (!m_cached) {
@@ -237,8 +238,13 @@ public:
 		}
 		if (!want_cover) throw exception_album_art_not_found();
 
-		const std::string url = cover_url_for(id, p_abort);
-		if (url.empty()) throw exception_album_art_not_found();
+		// 优先本地缓存：封面已经缓存过（磁盘/内存）就不再查封面地址、不联网。
+		const bool cover_cached = netease_cover::has(id);
+		std::string url;
+		if (!cover_cached) {
+			url = cover_url_for(id, p_abort);
+			if (url.empty()) throw exception_album_art_not_found();
+		}
 
 		// 取证用：把“请求方给的条目”也打出来 —— 自动切歌 / 切换选中项时
 		// 到底有没有人来要图，一眼就能看出来。
@@ -252,7 +258,9 @@ public:
 			const char * mode_name = (follow_mode == 1) ? "正在播放" : ((follow_mode == 2) ? "选中项" : "面板自己决定");
 			netease_log::write("foo_netease: 封面请求 —— 请求方给的是[" + asked + "]，封面跟随=" +
 				mode_name + "，要 id=" + std::to_string(asked_id) +
-				"，最终用 id=" + std::to_string(id) + " -> " + url +
+				"，最终用 id=" + std::to_string(id) +
+				(cover_cached ? std::string("（本地缓存命中，不请求在线）")
+					: (" -> " + url)) +
 				(id != asked_id ? "（面板要的不是设置里跟随的那首，按设置换掉）" : ""));
 		}
 		return fb2k::service_new<netease_cover_instance>(id, url, target);
@@ -348,11 +356,42 @@ bool get(int64_t id, std::string & bytes) {
 	// 内存没有 → 看磁盘缓存（按当前尺寸存；重启后不用重新下载）。
 	// 缓存上限设成 0 = 关闭缓存：不读盘，也不再写盘。
 	if (netease::Session::instance().cover_cache_limit_mb() <= 0) return false;
-	const std::string p = netease_cache::cover_path(id, netease::Session::instance().cover_size());
-	if (!read_file_bytes(p, bytes)) return false;
-	store_memory(id, bytes);
-	netease_cache::touch(p);
-	return true;
+	const int px = netease::Session::instance().cover_size();
+	const std::string p = netease_cache::cover_path(id, px);
+	if (read_file_bytes(p, bytes)) {
+		store_memory(id, bytes);
+		netease_cache::touch(p);
+		return true;
+	}
+	// 当前尺寸没有 → 看「原图」缓存（下载歌曲时存进来的封面），有就用它，不再联网。
+	if (px != 0) {
+		const std::string orig = netease_cache::cover_path(id, 0);
+		if (read_file_bytes(orig, bytes)) {
+			store_memory(id, bytes);
+			netease_cache::touch(orig);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool has(int64_t id) {
+	if (id <= 0) return false;
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		if (g_bytes.count(id)) return true;
+	}
+	if (netease::Session::instance().cover_cache_limit_mb() <= 0) return false;
+	const int px = netease::Session::instance().cover_size();
+	std::error_code ec;
+	const std::filesystem::path p(netease::to_wide(netease_cache::cover_path(id, px)));
+	if (std::filesystem::exists(p, ec) && !ec) return true;
+	if (px != 0) {
+		std::error_code ec2;
+		const std::filesystem::path orig(netease::to_wide(netease_cache::cover_path(id, 0)));
+		if (std::filesystem::exists(orig, ec2) && !ec2) return true;
+	}
+	return false;
 }
 
 void put(int64_t id, const std::string & bytes) {
@@ -360,6 +399,15 @@ void put(int64_t id, const std::string & bytes) {
 	store_memory(id, bytes);
 	if (netease::Session::instance().cover_cache_limit_mb() <= 0) return;   // 关闭缓存：不写盘
 	const std::string p = netease_cache::cover_path(id, netease::Session::instance().cover_size());
+	write_file_bytes(p, bytes);
+	netease_cache::maintain_async();
+}
+
+void put_original(int64_t id, const std::string & bytes) {
+	if (id <= 0 || bytes.empty()) return;
+	store_memory(id, bytes);
+	if (netease::Session::instance().cover_cache_limit_mb() <= 0) return;
+	const std::string p = netease_cache::cover_path(id, 0);
 	write_file_bytes(p, bytes);
 	netease_cache::maintain_async();
 }
@@ -410,6 +458,11 @@ void prefetch_async(int64_t id) {
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (g_bytes.count(id)) return;
+	}
+	// 磁盘上已有当前尺寸的封面：直接算命中，不用再去解析地址/下载。
+	if (netease_cover::has(id)) return;
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
 		if (!g_inflight.insert(id).second) return;
 	}
 	fb2k::splitTask([id] {

@@ -18,8 +18,15 @@ namespace netease_cover {
 // 取缓存中的封面字节；命中返回 true 并填充 bytes。
 bool get(int64_t id, std::string & bytes);
 
+// 是否已有缓存（内存或磁盘，按当前封面尺寸）。封面请求先用它判断，命中就不联网。
+bool has(int64_t id);
+
 // 放进缓存（超过上限会淘汰最旧的）。
 void put(int64_t id, const std::string & bytes);
+
+// 存一份原图到缓存（<root>\covers\<id>_orig.img）：下载的歌曲带封面时用，
+// 之后任意封面尺寸都优先用它，不再联网。
+void put_original(int64_t id, const std::string & bytes);
 
 // 后台预取：解析封面地址 + 下载 + 入缓存。同一 id 已在缓存/在下载中就跳过。
 void prefetch_async(int64_t id);
