@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "component_log.h"
 #include "song_cache.h"
@@ -20,6 +22,75 @@ namespace {
 // 小幅前跳（例如解码器回头重读几个 KB 的帧头）不值得重开连接：
 // 在同一连接上把中间字节读掉丢弃即可。跳得更远就重开 + Range，省带宽。
 const uint64_t kForwardSkip = 512 * 1024;
+
+// 后台把整首歌下载到 cache_final（先后缀 .part，完成后改名）。
+// 用在解码器不按顺序读的曲目（例如 MP3 先跳到文件尾读 ID3）：这时没法靠
+// "顺带写缓存"，就单独下一个完整文件。同一个目标不会同时跑两个。
+void download_cache_async(std::string url, CookieJar jar, std::string final_path) {
+	static std::mutex g_bg_mutex;
+	static std::set<std::string> g_bg_active;
+	{
+		std::lock_guard<std::mutex> lock(g_bg_mutex);
+		if (!g_bg_active.insert(final_path).second) return;
+	}
+	fb2k::splitTask([url = std::move(url), jar = std::move(jar), final_path = std::move(final_path)]() mutable {
+		const bool ok = [&]() -> bool {
+			const std::string part = final_path + ".part";
+			std::error_code ec;
+			std::filesystem::create_directories(
+				std::filesystem::path(netease::to_wide(netease_cache::songs_dir())), ec);
+			HttpRequestOptions options;
+			options.timeout_ms = 30000;
+			options.headers.push_back({ "Referer", "https://music.163.com" });
+			options.headers.push_back({ "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+			options.abort_requested = [] { return false; };
+			HttpStream stream;
+			std::string error;
+			if (!stream.open(url, jar, options, 0, &error)) return false;
+			const int64_t total = stream.total_size();
+			FILE * fp = nullptr;
+			if (_wfopen_s(&fp, netease::to_wide(part).c_str(), L"wb") != 0 || !fp) {
+				stream.close();
+				return false;
+			}
+			uint64_t written = 0;
+			std::vector<char> buf(256 * 1024);
+			for (;;) {
+				const int64_t n = stream.read(buf.data(), buf.size(), &error);
+				if (n < 0) break;
+				if (n == 0) { error.clear(); break; }
+				if (std::fwrite(buf.data(), 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
+					error = "write";
+					break;
+				}
+				written += static_cast<uint64_t>(n);
+			}
+			std::fclose(fp);
+			stream.close();
+			if (!error.empty() || written == 0 || (total > 0 && static_cast<int64_t>(written) != total)) {
+				_wremove(netease::to_wide(part).c_str());
+				return false;
+			}
+			// 顺带缓存那边如果已经写好了，保留它即可。
+			if (std::filesystem::exists(std::filesystem::path(netease::to_wide(final_path)), ec) && !ec) {
+				_wremove(netease::to_wide(part).c_str());
+				return true;
+			}
+			if (!::MoveFileExW(netease::to_wide(part).c_str(), netease::to_wide(final_path).c_str(),
+					MOVEFILE_REPLACE_EXISTING)) {
+				_wremove(netease::to_wide(part).c_str());
+				return false;
+			}
+			return true;
+		}();
+		if (ok) {
+			netease_log::write("foo_netease [cache] 后台下载完成 → " + final_path);
+			netease_cache::maintain_async();
+		}
+		std::lock_guard<std::mutex> lock(g_bg_mutex);
+		g_bg_active.erase(final_path);
+	});
+}
 
 // 用我们自己的 HTTP 客户端承载远端音频流，实现 SDK 的 file 接口。
 // 为什么要自己来：见 http_file.h 顶部说明 —— 内置 HTTP 输入拿不到云盘/Hi-Res 的数据，
@@ -131,7 +202,13 @@ private:
 	void tee_cache(const void * data, size_t bytes) {
 		if (m_cache_final.empty()) return;
 		if (!m_cache_fp) {
-			if (m_pos != 0) { abort_cache(); return; }
+			if (m_pos != 0) {
+				// 没从头读（解码器先跳转了）：改走后台整首下载。
+				const std::string target = m_cache_final;
+				abort_cache();
+				if (!target.empty()) download_cache_async(m_url, m_jar, target);
+				return;
+			}
 			std::error_code ec;
 			std::filesystem::create_directories(
 				std::filesystem::path(netease::to_wide(netease_cache::songs_dir())), ec);
@@ -145,7 +222,14 @@ private:
 			m_cache_fp = fp;
 			m_cache_written = 0;
 		}
-		if (m_pos > m_cache_written) { abort_cache(); return; }
+		if (m_pos > m_cache_written) {
+			// 解码器往前跳了（比如 MP3 先去读文件尾的标签）：顺序缓存写不全，
+			// 改成后台整首下载到同一个缓存路径。
+			const std::string target = m_cache_final;
+			abort_cache();
+			if (!target.empty()) download_cache_async(m_url, m_jar, target);
+			return;
+		}
 		const uint64_t skip = m_cache_written - m_pos;
 		if (bytes > skip) {
 			const size_t n = bytes - static_cast<size_t>(skip);
