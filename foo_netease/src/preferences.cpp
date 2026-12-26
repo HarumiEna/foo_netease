@@ -65,6 +65,7 @@ public:
 		COMMAND_HANDLER_EX(IDC_NETEASE_CACHE_BROWSE, BN_CLICKED, OnCacheBrowse)
 		COMMAND_HANDLER_EX(IDC_NETEASE_CACHE_DIR, EN_KILLFOCUS, OnCacheDirChanged)
 		COMMAND_HANDLER_EX(IDC_NETEASE_CACHE_LIMIT, EN_KILLFOCUS, OnCacheLimitChanged)
+		COMMAND_HANDLER_EX(IDC_NETEASE_COVER_CACHE_LIMIT, EN_KILLFOCUS, OnCoverCacheLimitChanged)
 		COMMAND_HANDLER_EX(IDC_NETEASE_QUALITY, CBN_SELCHANGE, OnQualityChanged)
 		COMMAND_HANDLER_EX(IDC_NETEASE_SCALE, CBN_SELCHANGE, OnScaleChanged)
 		COMMAND_HANDLER_EX(IDC_NETEASE_DL_BROWSE, BN_CLICKED, OnDownloadBrowse)
@@ -120,12 +121,17 @@ private:
 		SetDlgItemText(IDC_NETEASE_SEC_CACHE, netease::to_wide("缓存").c_str());
 		SetDlgItemText(IDC_NETEASE_CACHE_DIR_LBL, netease::to_wide("缓存目录：").c_str());
 		SetDlgItemText(IDC_NETEASE_CACHE_BROWSE, netease::to_wide("浏览…").c_str());
-		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT_LBL, netease::to_wide("上限：").c_str());
-		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT_UNIT,
-			netease::to_wide("MB（0 = 关闭并清空）").c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_HINT,
+			netease::to_wide("（上限填 0 = 关闭并清空）").c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT_LBL, netease::to_wide("歌曲上限：").c_str());
+		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT_UNIT, L"MB");
+		SetDlgItemText(IDC_NETEASE_COVER_CACHE_LIMIT_LBL, netease::to_wide("封面上限：").c_str());
+		SetDlgItemText(IDC_NETEASE_COVER_CACHE_UNIT, L"MB");
 		SetDlgItemText(IDC_NETEASE_CACHE_DIR, netease::to_wide(netease_cache::root_dir()).c_str());
 		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT,
 			std::to_wstring(netease::Session::instance().cache_limit_mb()).c_str());
+		SetDlgItemText(IDC_NETEASE_COVER_CACHE_LIMIT,
+			std::to_wstring(netease::Session::instance().cover_cache_limit_mb()).c_str());
 
 		::SetDlgItemTextW(m_hWnd, IDC_NETEASE_FOLLOW_CURSOR,
 			netease::to_wide("列表光标跟随正在播放").c_str());
@@ -263,7 +269,22 @@ private:
 		netease::Session::instance().set_cache_limit_mb(mb);
 		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT, std::to_wstring(mb).c_str());
 		netease_cache::maintain_async();
-		log_line("foo_netease: 缓存上限 = " + std::to_string(mb) + " MB");
+		log_line("foo_netease: 歌曲缓存上限 = " + std::to_string(mb) + " MB");
+	}
+
+	void OnCoverCacheLimitChanged(UINT, int, CWindow) {
+		wchar_t buffer[64] = {};
+		::GetDlgItemTextW(m_hWnd, IDC_NETEASE_COVER_CACHE_LIMIT, buffer, 64);
+		int mb = 128;
+		const std::string text = netease::to_utf8(buffer);
+		if (!text.empty()) {
+			try { mb = std::stoi(text); } catch (...) { mb = 128; }
+		}
+		if (mb < 0) mb = 0;
+		netease::Session::instance().set_cover_cache_limit_mb(mb);
+		SetDlgItemText(IDC_NETEASE_COVER_CACHE_LIMIT, std::to_wstring(mb).c_str());
+		netease_cache::maintain_async();
+		log_line("foo_netease: 封面缓存上限 = " + std::to_string(mb) + " MB");
 	}
 
 	void OnPanel(UINT, int, CWindow) {

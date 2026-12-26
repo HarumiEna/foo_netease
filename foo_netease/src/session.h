@@ -83,11 +83,15 @@ public:
 	int cover_size() const;
 	void set_cover_size(int px);
 
-	// --- 缓存目录（空 = 用默认：<profile>\foo_netease_cache）与容量上限（MB；0 = 不缓存） ---
+	// --- 缓存目录（空 = 用默认：<profile>\foo_netease_cache） ---
 	std::string cache_dir() const;
 	void set_cache_dir(const std::string & dir);
+	// 歌曲缓存上限（MB；0 = 关闭并清空）；与封面缓存上限分开
 	int cache_limit_mb() const;
 	void set_cache_limit_mb(int mb);
+	// 封面缓存上限（MB；0 = 关闭并清空；默认 128）
+	int cover_cache_limit_mb() const;
+	void set_cover_cache_limit_mb(int mb);
 
 	// --- 播放列表光标是否跟随正在播放（默认关，见 netease_data.h 的说明） ---
 	bool follow_cursor() const;
@@ -125,6 +129,7 @@ private:
 	std::atomic<int> m_cover_follow{ 0 };        // 封面跟随：0=面板自己决定，1=正在播放，2=选中项
 	std::atomic<int> m_cover_size{ 800 };        // 封面请求边长像素；0 = 原图
 	std::atomic<int> m_cache_limit_mb{ 1024 };   // 缓存容量上限（MB）；0 = 不缓存
+	std::atomic<int> m_cover_cache_limit_mb{ 128 };   // 封面缓存上限（MB）；0 = 不缓存
 	std::atomic<bool> m_follow_cursor{ false };  // 列表光标跟随正在播放
 	std::atomic<uint64_t> m_generation{ 0 };
 	std::atomic<bool> m_shutting_down{ false };

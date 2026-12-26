@@ -2269,19 +2269,21 @@ void touch(const std::string & path) {
 		std::filesystem::file_time_type::clock::now(), ec);
 }
 
-void maintain() {
-	const int limit_mb = netease::Session::instance().cache_limit_mb();
-	// 上限为 0 = 关闭缓存：limit=0，下面的淘汰循环会清掉整个缓存目录（并把封面也清掉）。
+namespace {
+
+// 按上限清理某一个缓存目录（songs/ 或 covers/）：总量超上限就删最久没访问的，直到不超。
+// limit_mb <= 0 = 关闭该类别：清空这个目录（limit=0，删掉所有文件）。
+void maintain_dir(const std::string & dir_utf8, int limit_mb, const char * label) {
 	const uint64_t limit = (limit_mb > 0)
 		? static_cast<uint64_t>(limit_mb) * 1024ULL * 1024ULL : 0ULL;
 	std::error_code ec;
-	const std::filesystem::path root(netease::to_wide(root_dir()));
-	if (!std::filesystem::exists(root, ec) || ec) return;
+	const std::filesystem::path dir(netease::to_wide(dir_utf8));
+	if (!std::filesystem::exists(dir, ec) || ec) return;
 
 	struct Item { std::filesystem::path path; uint64_t size; std::filesystem::file_time_type mtime; };
 	std::vector<Item> files;
 	uint64_t total = 0;
-	std::filesystem::recursive_directory_iterator it(root, ec), end;
+	std::filesystem::recursive_directory_iterator it(dir, ec), end;
 	for (; it != end; it.increment(ec)) {
 		if (ec) break;
 		std::error_code ec2;
@@ -2315,10 +2317,18 @@ void maintain() {
 		}
 	}
 	if (removed > 0) {
-		netease_log::write("foo_netease: 缓存清理 —— 删除 " + std::to_string(removed) +
-			" 个最久未访问的文件，剩余 " + std::to_string(total / (1024 * 1024)) + " MB（上限 " +
-			std::to_string(limit_mb) + " MB）");
+		netease_log::write(std::string("foo_netease: ") + label + "缓存清理 —— 删除 " +
+			std::to_string(removed) + " 个最久未访问的文件，剩余 " +
+			std::to_string(total / (1024 * 1024)) + " MB（上限 " + std::to_string(limit_mb) + " MB）");
 	}
+}
+
+} // namespace
+
+void maintain() {
+	// 歌曲缓存与封面缓存各有各的上限；0 = 关闭该类别并清空它。
+	maintain_dir(songs_dir(), netease::Session::instance().cache_limit_mb(), "歌曲");
+	maintain_dir(covers_dir(), netease::Session::instance().cover_cache_limit_mb(), "封面");
 }
 
 void maintain_async() {

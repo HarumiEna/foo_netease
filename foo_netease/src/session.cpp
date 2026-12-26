@@ -22,6 +22,7 @@ const char * kCfgFollowCursor = "foo_netease.follow_cursor"; // "1"/"0"
 const char * kCfgCoverSize = "foo_netease.cover_size";     // "500"/"800"/"orig"
 const char * kCfgCacheDir = "foo_netease.cache_dir";       // 空 = 用默认目录
 const char * kCfgCacheLimit = "foo_netease.cache_limit_mb"; // MB；0 = 不缓存
+const char * kCfgCoverCacheLimit = "foo_netease.cover_cache_limit_mb"; // 封面缓存上限（MB）；0 = 关闭并清空
 
 const int kPollIntervalMs = 2000;
 const int kPollTotalMs = 600000;   // 单次登录会话最长等待 10 分钟（换新码会重置计时）
@@ -215,6 +216,14 @@ void Session::set_cache_limit_mb(int mb) {
 	cfg_set(kCfgCacheLimit, std::to_string(v));
 }
 
+int Session::cover_cache_limit_mb() const { return m_cover_cache_limit_mb.load(); }
+
+void Session::set_cover_cache_limit_mb(int mb) {
+	const int v = mb < 0 ? 0 : (mb > 1024 * 1024 ? 1024 * 1024 : mb);
+	m_cover_cache_limit_mb = v;
+	cfg_set(kCfgCoverCacheLimit, std::to_string(v));
+}
+
 void Session::save_credentials() {
 	const std::string cookie = cookie_header();
 	if (cookie.empty()) return;
@@ -244,6 +253,12 @@ void Session::load_credentials() {
 		int mb = 1024;
 		if (!lim.empty()) { try { mb = std::stoi(lim); } catch (...) { mb = 1024; } }
 		m_cache_limit_mb = mb < 0 ? 0 : mb;
+	}
+	{
+		const std::string lim = cfg_get(kCfgCoverCacheLimit);
+		int mb = 128;
+		if (!lim.empty()) { try { mb = std::stoi(lim); } catch (...) { mb = 128; } }
+		m_cover_cache_limit_mb = mb < 0 ? 0 : mb;
 	}
 
 	// 封面跟随：默认“面板自己决定”（组件不干预）。只有显式存过 playing/focus 才代换，
