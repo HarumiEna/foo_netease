@@ -2271,8 +2271,9 @@ void touch(const std::string & path) {
 
 void maintain() {
 	const int limit_mb = netease::Session::instance().cache_limit_mb();
-	if (limit_mb <= 0) return;
-	const uint64_t limit = static_cast<uint64_t>(limit_mb) * 1024ULL * 1024ULL;
+	// 上限为 0 = 关闭缓存：limit=0，下面的淘汰循环会清掉整个缓存目录（并把封面也清掉）。
+	const uint64_t limit = (limit_mb > 0)
+		? static_cast<uint64_t>(limit_mb) * 1024ULL * 1024ULL : 0ULL;
 	std::error_code ec;
 	const std::filesystem::path root(netease::to_wide(root_dir()));
 	if (!std::filesystem::exists(root, ec) || ec) return;
@@ -2280,7 +2281,6 @@ void maintain() {
 	struct Item { std::filesystem::path path; uint64_t size; std::filesystem::file_time_type mtime; };
 	std::vector<Item> files;
 	uint64_t total = 0;
-	const auto now = std::filesystem::file_time_type::clock::now();
 	std::filesystem::recursive_directory_iterator it(root, ec), end;
 	for (; it != end; it.increment(ec)) {
 		if (ec) break;
@@ -2292,11 +2292,10 @@ void maintain() {
 		if (ec2) continue;
 		const std::wstring name = it->path().filename().wstring();
 		if (name.size() >= 5 && name.compare(name.size() - 5, 5, L".part") == 0) {
-			// 陈旧 .part（超过 1 小时）直接删掉，避免异常退出留下的垃圾占空间。
-			if ((now - mt) > std::chrono::hours(1)) {
-				std::error_code ec3;
-				std::filesystem::remove(it->path(), ec3);
-			}
+			// .part 是没写完的半截文件（中止播放 / 异常退出留下的），永远用不了，
+			// 直接尝试删掉。正在被播放流写入的那个会因为文件被占用而删不掉，跳过即可。
+			std::error_code ec3;
+			std::filesystem::remove(it->path(), ec3);
 			continue;
 		}
 		files.push_back({ it->path(), static_cast<uint64_t>(sz), mt });

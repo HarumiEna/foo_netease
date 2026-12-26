@@ -392,7 +392,8 @@ public:
 					return false;
 				}
 			};
-			if (play_cached(netease_cache::find_song(id, want_level))) return;
+			const bool cache_enabled = netease::Session::instance().cache_limit_mb() > 0;
+			if (cache_enabled && play_cached(netease_cache::find_song(id, want_level))) return;
 
 			std::string url, format_type, error;
 			std::string actual_level;
@@ -402,7 +403,8 @@ public:
 				throw exception_io_data(error.c_str());
 			}
 			// 解析结果可能降档：再按**实际档位**找一次缓存（之前播过同档位）。
-			if (!actual_level.empty() && play_cached(netease_cache::find_song(id, actual_level))) return;
+			if (cache_enabled && !actual_level.empty() &&
+				play_cached(netease_cache::find_song(id, actual_level))) return;
 
 			// 关键一步：把**我们自己的 file** 作为 p_filehint 传进去，数据就不再走
 			// foobar2000 内置的下载路径（那条路在云盘 / Hi-Res 上拿不到数据）。

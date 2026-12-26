@@ -122,7 +122,7 @@ private:
 		SetDlgItemText(IDC_NETEASE_CACHE_BROWSE, netease::to_wide("浏览…").c_str());
 		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT_LBL, netease::to_wide("上限：").c_str());
 		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT_UNIT,
-			netease::to_wide("MB（0 = 不缓存）").c_str());
+			netease::to_wide("MB（0 = 关闭并清空）").c_str());
 		SetDlgItemText(IDC_NETEASE_CACHE_DIR, netease::to_wide(netease_cache::root_dir()).c_str());
 		SetDlgItemText(IDC_NETEASE_CACHE_LIMIT,
 			std::to_wstring(netease::Session::instance().cache_limit_mb()).c_str());

@@ -346,6 +346,8 @@ bool get(int64_t id, std::string & bytes) {
 		}
 	}
 	// 内存没有 → 看磁盘缓存（按当前尺寸存；重启后不用重新下载）。
+	// 缓存上限设成 0 = 关闭缓存：不读盘，也不再写盘。
+	if (netease::Session::instance().cache_limit_mb() <= 0) return false;
 	const std::string p = netease_cache::cover_path(id, netease::Session::instance().cover_size());
 	if (!read_file_bytes(p, bytes)) return false;
 	store_memory(id, bytes);
@@ -356,6 +358,7 @@ bool get(int64_t id, std::string & bytes) {
 void put(int64_t id, const std::string & bytes) {
 	if (id <= 0 || bytes.empty()) return;
 	store_memory(id, bytes);
+	if (netease::Session::instance().cache_limit_mb() <= 0) return;   // 关闭缓存：不写盘
 	const std::string p = netease_cache::cover_path(id, netease::Session::instance().cover_size());
 	write_file_bytes(p, bytes);
 	netease_cache::maintain_async();
