@@ -699,11 +699,20 @@ public:
 			store_codec_fallback(id, format_type);
 			service_ptr_t<input_entry> chosen;
 			bool chosen_ok = false;
+			// 给解码器的“路径”必须带正确扩展名：MP4/M4A 解复用器会看路径扩展名判断格式，
+			// 直接传 CDN 直链（没有扩展名）会报「不支持的文件格式」。
+			const std::string service_path = ext.empty()
+				? std::string("foo_netease_stream.bin")
+				: (std::string("foo_netease_stream.") + ext);
 			if (!ext.empty()) {
-				const std::string service_path = std::string("foo_netease_stream.") + ext;
 				chosen_ok = input_entry::g_find_service_by_path(chosen, service_path.c_str()) && chosen.is_valid();
 			}
 			const bool verbose = g_open_calls.load() <= 12;
+			bool opened = false;
+			std::string last_error = "没有可用的解码器";
+			auto reset_stream = [&]() {
+				try { stream->reopen(p_abort); } catch (...) {}
+			};
 			try {
 				if (chosen_ok) {
 					if (verbose) {
@@ -711,15 +720,44 @@ public:
 							"」选定解码器「" + (chosen->get_name_() ? chosen->get_name_() : "?") +
 							"」（数据走我们提供的 file）");
 					}
-					chosen->open_for_decoding(m_decoder, stream, clean_url.c_str(), p_abort);
-				} else {
-					if (verbose) {
-						netease_log::write("foo_netease [input] 未能按格式选定解码器，回退让框架按路径选择（格式=" +
-							(format_type.empty() ? std::string("未知") : format_type) + "）");
+					try {
+						chosen->open_for_decoding(m_decoder, stream, service_path.c_str(), p_abort);
+						opened = true;
+					} catch (const std::exception & ex) {
+						last_error = ex.what();
+						netease_log::write(std::string("foo_netease [input] 解码器「") +
+							(chosen->get_name_() ? chosen->get_name_() : "?") + "」打不开：" + ex.what());
+						reset_stream();
 					}
-					// 必须用**去掉查询串**的路径：框架按路径末尾的扩展名认格式，
-					// 直链的签名串（含 + / =）会把 ".m4a" 弄脏，结果就是「不支持的文件格式」。
-					input_entry::g_open_for_decoding(m_decoder, stream, clean_url.c_str(), p_abort);
+				}
+				// 同一个扩展名可能对应多个输入组件（比如 .m4a 既有 MP4 解复用器也有 FFmpeg 封装），
+				// 按扩展名把能认这个路径的都试一遍，哪个能读我们的流就用哪个。
+				if (!opened && !ext.empty()) {
+					service_enum_t<input_entry> e;
+					service_ptr_t<input_entry> p;
+					while (e.next(p)) {
+						if (!p.is_valid()) continue;
+						if (chosen_ok && p.get_ptr() == chosen.get_ptr()) continue;
+						if (!p->is_our_path(service_path.c_str(), ext.c_str())) continue;
+						try {
+							p->open_for_decoding(m_decoder, stream, service_path.c_str(), p_abort);
+							opened = true;
+							netease_log::write(std::string("foo_netease [input] 改用解码器「") +
+								(p->get_name_() ? p->get_name_() : "?") + "」成功（格式=" + ext + "）");
+							break;
+						} catch (const std::exception & ex) {
+							last_error = ex.what();
+							netease_log::write(std::string("foo_netease [input] 解码器「") +
+								(p->get_name_() ? p->get_name_() : "?") + "」打不开：" + ex.what());
+							reset_stream();
+						}
+					}
+				}
+				if (!opened) {
+					netease_log::write("foo_netease [input] 按扩展名试的解码器都不行，回退让框架按路径选择（格式=" +
+						(format_type.empty() ? std::string("未知") : format_type) + "）");
+					input_entry::g_open_for_decoding(m_decoder, stream, service_path.c_str(), p_abort);
+					opened = true;
 				}
 			} catch (const std::exception & ex) {
 				// 把"打开解码器"这一步的失败原因留下来——不然用户只会看到一句
