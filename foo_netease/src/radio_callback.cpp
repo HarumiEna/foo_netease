@@ -132,7 +132,8 @@ public:
 					std::strncmp(path, file_prefix, sizeof(file_prefix) - 1) == 0);
 			if (is_netease) {
 				const int64_t id = std::strtoll(path + sizeof(prefix) - 1, nullptr, 10);
-				if (id > 0) {
+				// 断网时没缓存的歌由 input 用占位静音代替：不要记最近播放、不要建账号同步会话。
+				if (id > 0 && !netease_data::take_silent_skip(id)) {
 					netease_cover::prefetch_async(id);
 					// 本机播放记录：服务端不认 foobar2000 的播放，自己记一份。
 					netease_data::recent_local_add(id);

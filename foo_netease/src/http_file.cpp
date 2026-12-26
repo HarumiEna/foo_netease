@@ -85,6 +85,7 @@ void download_cache_async(std::string url, CookieJar jar, std::string final_path
 		}();
 		if (ok) {
 			netease_log::write("foo_netease [cache] 后台下载完成 → " + final_path);
+			netease_cache::index_note_file(final_path);
 			netease_cache::maintain_async();
 		}
 		std::lock_guard<std::mutex> lock(g_bg_mutex);
@@ -248,6 +249,7 @@ private:
 			if (::MoveFileExW(netease::to_wide(m_cache_part).c_str(),
 					netease::to_wide(m_cache_final).c_str(), MOVEFILE_REPLACE_EXISTING)) {
 				netease_log::write("foo_netease [cache] 歌曲已缓存 → " + m_cache_final);
+				netease_cache::index_note_file(m_cache_final);
 				netease_cache::maintain_async();
 			} else {
 				_wremove(netease::to_wide(m_cache_part).c_str());

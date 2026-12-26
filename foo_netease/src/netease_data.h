@@ -224,6 +224,11 @@ bool is_no_source(int64_t song_id);
 void note_open_failed();
 bool take_open_failed();
 
+// 断网时 input 用一段占位静音代替没缓存的歌（避免 foobar 弹打开失败弹窗）；
+// play_callback 靠这个判断是占位静音，不记「最近播放」、不建账号同步会话。
+void note_silent_skip(int64_t song_id);
+bool take_silent_skip(int64_t song_id);
+
 void recent_local_add(int64_t song_id);
 void recent_local_add_file(const std::string & path, const std::string & title,
 	const std::string & artists, const std::string & album, int64_t duration_ms);

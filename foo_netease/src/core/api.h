@@ -28,6 +28,7 @@ struct ApiCall {
 //  · 直链带时效签名，响应里的 expi 是有效秒数（实测 1200），因此缓存必须远短于它。
 struct SongUrlInfo {
 	bool ok = false;
+	bool network_error = false;   // 网络层失败（连不上/超时）：不是「无音源」
 	std::string error;
 	int64_t id = 0;
 	std::string url;          // 播放直链；为空表示拿不到（无版权 / 需会员 / 需登录）

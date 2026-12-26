@@ -90,6 +90,7 @@ public:
 		netease_data::recent_local_load();
 		netease_data::downloads_load();
 		netease_cache::maintain_async();   // 按容量上限清一次缓存（最久没听的先删）
+		netease_cache::migrate_legacy_async();   // 自定义缓存目录时：把默认目录里的旧缓存搬过去
 		// 先记一次“当前选中项”，免得用户不改选中项时「封面跟随：选中项」没有可用值。
 		capture_focus_path();
 		netease_log::write("foo_netease: 当前选中项 = " +

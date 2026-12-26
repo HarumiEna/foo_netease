@@ -3,12 +3,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <random>
+#include <cctype>
 #include <string>
 #include <atomic>
 #include <mutex>
 #include <set>
 #include <unordered_map>
 #include <vector>
+#include <wininet.h>
 
 #include "component_log.h"
 #include "core/api.h"
@@ -40,6 +44,15 @@
 // 这样一来请求头、URL 编码、超时、Range、abort 全部在我们手里。
 
 namespace {
+
+#pragma comment(lib, "wininet.lib")
+
+// 系统层面是否有网络连接（网卡禁用/拔网线/Wi-Fi 断开时会返回 false）。
+bool system_online() {
+	if (std::getenv("FOO_NETEASE_FORCE_OFFLINE")) return false;   // 测试/调试：强制按断网处理
+	DWORD flags = 0;
+	return ::InternetGetConnectedState(&flags, 0) != FALSE;
+}
 
 // 技术信息（采样率 / 声道 / 位深 / 码率）只有解码器知道，而 get_info() 有两种场景：
 //   · 播放中：m_decoder 有效，可以直接问解码器；
@@ -276,11 +289,213 @@ std::string strip_query(const std::string & url) {
 	return q == std::string::npos ? url : url.substr(0, q);
 }
 
+// ---- 断网乱序（shuffle）时「优先播没放过的缓存歌」 ----
+// foobar 没公开“按乱序取下一项”的接口，这里自己记离线期间放过的缓存歌：
+// 乱序模式下优先从还没放过的缓存歌里随机挑一首；全都放过一轮后再清空重新来。
+std::mutex g_offline_used_mutex;
+std::set<int64_t> g_offline_used_ids;
+
+void note_offline_cached_played(int64_t id) {
+	if (id <= 0) return;
+	std::lock_guard<std::mutex> lock(g_offline_used_mutex);
+	g_offline_used_ids.insert(id);
+}
+
+void clear_offline_played() {
+	std::lock_guard<std::mutex> lock(g_offline_used_mutex);
+	g_offline_used_ids.clear();
+}
+
+// 当前播放顺序是不是乱序/随机（中文 / 英文界面）。
+bool playback_order_is_shuffle(playlist_manager & pm) {
+	if (std::getenv("FOO_NETEASE_TEST_SHUFFLE")) return true;   // 测试/调试：强制按乱序处理
+	try {
+		const t_size idx = pm.playback_order_get_active();
+		const char * nm = pm.playback_order_get_name(idx);
+		if (!nm) return false;
+		const std::string s(nm);
+		if (s.find("乱序") != std::string::npos || s.find("随机") != std::string::npos) return true;
+		std::string low(s);
+		for (char & c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		return low.find("shuffle") != std::string::npos || low.find("random") != std::string::npos;
+	} catch (...) {
+		return false;
+	}
+}
+
+// 断网时没缓存的歌已经用占位静音让这次「打开」成功（所以 foobar 不弹错误框）。
+// 这里在主线程直接跳到当前播放列表里下一首「离线能播」的歌（已下载本地文件，或任意音质有缓存，
+// 用已缓存歌曲索引判断），从当前这首往后找、到末尾绕回开头；整张列表都没有才停止播放。
+// 这样不用让 foobar 一首首打开占位歌（切换太快会把 ESLyric 等插件搞崩）。
+void schedule_offline_jump(int64_t failed_id) {
+	fb2k::inMainThread([failed_id] {
+		auto pc = playback_control::get();
+		auto pm = playlist_manager::get();
+		if (!pc.is_valid() || !pm.is_valid()) return;
+
+		// 用户已经切到别的歌了就别干预。
+		metadb_handle_ptr now;
+		pc->get_now_playing(now);
+		bool same = true;
+		if (now.is_valid()) {
+			int64_t nid = 0;
+			std::string lvl;
+			int64_t no = 0;
+			if (parse_song_path(now->get_path(), nid, lvl, no)) same = (nid == failed_id);
+			else same = false;
+		}
+		if (!same) return;
+
+		const t_size active = pm->get_active_playlist();
+		if (active == pfc::infinite_size) {
+			netease_log::write("foo_netease: 断网且没有活动播放列表，停止播放 id=" + std::to_string(failed_id));
+			pc->stop();
+			return;
+		}
+		const t_size count = pm->playlist_get_item_count(active);
+		t_size cur = pfc::infinite_size;
+		if (now.is_valid()) {
+			for (t_size i = 0; i < count; ++i) {
+				if (pm->playlist_get_item_handle(active, i) == now) { cur = i; break; }
+			}
+		}
+		if (cur == pfc::infinite_size) {
+			for (t_size i = 0; i < count; ++i) {
+				metadb_handle_ptr h = pm->playlist_get_item_handle(active, i);
+				if (!h.is_valid()) continue;
+				int64_t nid = 0;
+				std::string lvl;
+				int64_t no = 0;
+				if (parse_song_path(h->get_path(), nid, lvl, no) && nid == failed_id) { cur = i; break; }
+			}
+		}
+		if (cur == pfc::infinite_size) {
+			netease_log::write("foo_netease: 断网失败，但当前播放列表里找不到失败的那一项，停止播放 id=" +
+				std::to_string(failed_id));
+			pc->stop();
+			return;
+		}
+
+		// 收集当前播放列表里所有「离线能播」的项（已下载本地文件，或任意音质有缓存）。
+		std::vector<std::pair<t_size, int64_t>> playable;
+		for (t_size i = 0; i < count; ++i) {
+			metadb_handle_ptr h = pm->playlist_get_item_handle(active, i);
+			if (!h.is_valid()) continue;
+			int64_t id = 0;
+			std::string lvl;
+			int64_t no = 0;
+			if (!parse_song_path(h->get_path(), id, lvl, no) || id <= 0 || id == failed_id) continue;
+			bool ok = netease_cache::is_cached_song(id);
+			if (!ok) {
+				std::string local_path;
+				ok = netease_data::local_file_for(id, local_path);
+			}
+			if (ok) playable.emplace_back(i, id);
+		}
+		if (playable.empty()) {
+			netease_log::write("foo_netease: 断网且当前播放列表没有可离线播放的歌曲，停止播放 id=" +
+				std::to_string(failed_id));
+			pc->stop();
+			return;
+		}
+
+		t_size target = pfc::infinite_size;
+		int64_t target_id = 0;
+		if (playback_order_is_shuffle(*pm)) {
+			// 乱序：优先还没有放过的缓存歌；都放过一轮了再清空重新来。
+			std::vector<const std::pair<t_size, int64_t> *> fresh;
+			{
+				std::lock_guard<std::mutex> lock(g_offline_used_mutex);
+				for (const auto & c : playable) {
+					if (g_offline_used_ids.count(c.second) == 0) fresh.push_back(&c);
+				}
+				if (fresh.empty()) {
+					g_offline_used_ids.clear();
+					for (const auto & c : playable) fresh.push_back(&c);
+				}
+				if (!fresh.empty()) {
+					static std::mt19937 rng(static_cast<uint32_t>(::GetTickCount64() ^
+						static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_offline_used_mutex))));
+					const size_t pick = rng() % fresh.size();
+					target = fresh[pick]->first;
+					target_id = fresh[pick]->second;
+					g_offline_used_ids.insert(target_id);
+				}
+			}
+			if (target != pfc::infinite_size) {
+				netease_log::write("foo_netease: 断网（乱序），改播当前播放列表里没放过的已缓存歌曲 id=" +
+					std::to_string(target_id));
+			}
+		} else {
+			// 顺序：从当前这首往后找、到末尾绕回开头。
+			for (t_size step = 1; step < count && target == pfc::infinite_size; ++step) {
+				const t_size idx = (cur + step) % count;
+				for (const auto & c : playable) {
+					if (c.first == idx) { target = idx; target_id = c.second; break; }
+				}
+			}
+			if (target != pfc::infinite_size) {
+				netease_log::write("foo_netease: 断网，自动跳过没缓存的歌，改播当前播放列表里已缓存的 id=" +
+					std::to_string(target_id));
+			}
+		}
+		if (target == pfc::infinite_size) {
+			netease_log::write("foo_netease: 断网且当前播放列表没有可离线播放的歌曲，停止播放 id=" +
+				std::to_string(failed_id));
+			pc->stop();
+			return;
+		}
+		pm->playlist_set_focus_item(active, target);
+		pm->activeplaylist_execute_default_action(target);
+	});
+}
+
+// 写一个短的静音 WAV（8kHz / 8bit / 单声道 2 秒），断网时用来占位跳过没缓存的歌。
+std::string ensure_silent_wav() {
+	const std::string dir = netease_cache::root_dir();
+	if (dir.empty()) return std::string();
+	const std::string path = dir + "\\silence_skip.wav";
+	const uint32_t rate = 8000;
+	const uint32_t data_bytes = rate * 2;   // 2 秒（给主线程留出直接跳到目标歌曲的时间）
+	std::error_code ec;
+	const std::filesystem::path wav_path(netease::to_wide(path));
+	if (std::filesystem::exists(wav_path, ec) && !ec) {
+		std::error_code szec;
+		const auto sz = std::filesystem::file_size(wav_path, szec);
+		if (!szec && sz == static_cast<uintmax_t>(44 + data_bytes)) return path;   // 已是新版占位文件
+	}
+	std::filesystem::create_directories(std::filesystem::path(netease::to_wide(dir)), ec);
+	std::string wav;
+	auto u16 = [&wav](uint16_t v) {
+		wav.push_back(static_cast<char>(v & 0xff));
+		wav.push_back(static_cast<char>((v >> 8) & 0xff));
+	};
+	auto u32 = [&wav](uint32_t v) {
+		for (int i = 0; i < 4; ++i) wav.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+	};
+	wav += "RIFF"; u32(36 + data_bytes); wav += "WAVE";
+	wav += "fmt "; u32(16); u16(1); u16(1); u32(rate); u32(rate); u16(1); u16(8);
+	wav += "data"; u32(data_bytes); wav.append(data_bytes, static_cast<char>(0x80));   // 8bit PCM 静音 = 128
+	std::ofstream out(std::filesystem::path(netease::to_wide(path)), std::ios::binary | std::ios::trunc);
+	if (!out) return std::string();
+	out.write(wav.data(), static_cast<std::streamsize>(wav.size()));
+	return out ? path : std::string();
+}
+
 // 解析 CDN 直链。失败时把原因写进 error 并写日志——因为最终会被 foobar2000
 // 显示成"无法打开"，用户需要能看出到底是无版权、要会员还是网络问题。
 bool resolve_cdn_url(int64_t id, const std::string & level_hint, std::string & url,
 	std::string & out_type, std::string & error, abort_callback & abort,
-	std::string * out_level = nullptr, bool * out_trial = nullptr) {
+	std::string * out_level = nullptr, bool * out_trial = nullptr,
+	bool * out_network_failure = nullptr) {
+	// 断网时快速失败：不去等网络超时，也不标「无音源」（已下载/已缓存的歌不受影响）。
+	if (!system_online()) {
+		if (out_network_failure) *out_network_failure = true;
+		out_type.clear();
+		error = "网络不可用（断网），无法解析播放直链；已下载/已缓存的歌曲仍可播放";
+		netease_log::write("foo_netease: 直链解析失败（断网）id=" + std::to_string(id) + " —— " + error);
+		return false;
+	}
 	netease::CookieJar jar;
 	std::unique_ptr<netease::NeteaseApi> holder;
 	make_api(jar, holder, abort);
@@ -288,6 +503,7 @@ bool resolve_cdn_url(int64_t id, const std::string & level_hint, std::string & u
 	const std::string level = level_hint.empty() ? netease::Session::instance().quality() : level_hint;
 	netease::SongUrlInfo info = holder->song_url_with_fallback(id, level);
 	if (!info.url.empty()) {
+		clear_offline_played();
 		url = info.url;
 		out_type = info.type;
 		if (out_level) *out_level = info.level;
@@ -302,6 +518,19 @@ bool resolve_cdn_url(int64_t id, const std::string & level_hint, std::string & u
 		// 这是本地日志，且直链 20 分钟就失效，留存风险可接受。
 		netease_log::write("foo_netease:   直链 = " + info.url);
 		return true;
+	}
+
+	// 网络层失败（连不上/超时）：不是「无音源」，也不能触发自动跳歌（否则断网时会一直换歌卡住）。
+	// 顺手清掉之前可能因断网被误标的无音源标记。
+	if (info.network_error) {
+		if (out_network_failure) *out_network_failure = true;
+		netease_data::clear_no_source(id);
+		out_type.clear();
+		error = "网络不可用，无法解析播放直链：" +
+			(info.error.empty() ? std::string("网络错误") : info.error);
+		netease_log::write("foo_netease: 直链解析失败（网络错误，不标无音源）id=" +
+			std::to_string(id) + " —— " + info.error);
+		return false;
 	}
 
 	// 记成「无音源」：get_info 会给它挂 %netease_nosource%，播放时也会自动跳过。
@@ -356,6 +585,7 @@ public:
 					input_entry::g_open_for_decoding(m_decoder, local_file, local_path.c_str(), p_abort);
 					netease_log::write("foo_netease [input] 播放本地文件 id=" + std::to_string(id) +
 						" → " + local_path);
+					if (!system_online()) note_offline_cached_played(id);
 					netease_data::set_now_playing_path(std::string(m_path.c_str()));
 					netease_cover::prefetch_async(id);
 					netease_lyric::ensure_async(id, std::string(m_path));
@@ -380,6 +610,7 @@ public:
 					netease_cache::touch(cached_path);   // LRU：更新访问时间
 					netease_log::write("foo_netease [input] 命中歌曲缓存 id=" + std::to_string(id) +
 						" → " + cached_path);
+					if (!system_online()) note_offline_cached_played(id);
 					netease_data::set_now_playing_path(std::string(m_path.c_str()));
 					netease_cover::prefetch_async(id);
 					netease_lyric::ensure_async(id, std::string(m_path));
@@ -389,6 +620,7 @@ public:
 					netease_log::write(std::string("foo_netease [input] 缓存文件不可用，删掉重取：") + ex.what());
 					std::error_code ec;
 					std::filesystem::remove(std::filesystem::path(netease::to_wide(cached_path)), ec);
+					netease_cache::index_refresh();   // 缓存文件没了，更新索引，别再把它当可离线播
 					return false;
 				}
 			};
@@ -397,8 +629,23 @@ public:
 			std::string url, format_type, error;
 			std::string actual_level;
 			bool trial = false;
+			bool net_fail = false;
 			if (!resolve_cdn_url(id, level, url, format_type, error, p_abort,
-					&actual_level, &trial)) {
+					&actual_level, &trial, &net_fail)) {
+				// 断网 / 网络失败：同音质缓存没命中 → 回退到这首歌已经缓存的其它音质，保证离线也能播。
+				// （有网时不会走到这里，仍然坚持同音质在线，不拿其它音质顶替。）
+				if (cache_enabled && net_fail) {
+					const std::string any_cached = netease_cache::find_song_any(id);
+					if (!any_cached.empty()) {
+						netease_log::write("foo_netease [input] 网络不可用，改用这首歌已缓存的其它音质 id=" +
+							std::to_string(id) + "（路径要求 " + want_level + "）→ " + any_cached);
+						if (play_cached(any_cached)) return;
+					}
+				}
+				// 断网/网络失败且这首歌没有可播缓存：不抛错（否则 foobar 会弹「无法打开用于播放的项目」）。
+				// 改用一段占位静音让这次打开成功，foobar 会自动跳到播放列表下一首；
+				// 下一首有缓存就正常播，整张列表都没缓存时会自动停止播放。
+				if (net_fail && open_silent_skip(id, p_abort)) return;
 				throw exception_io_data(error.c_str());
 			}
 			// 解析结果可能降档：再按**实际档位**找一次缓存（之前播过同档位）。
@@ -483,6 +730,28 @@ public:
 		}
 	}
 
+	// 断网且这首歌没缓存：用占位静音让打开成功，foobar 会静默跳到下一首（不弹错误框）。
+	bool open_silent_skip(int64_t id, abort_callback & abort) {
+		(void)abort;
+		const std::string wav = ensure_silent_wav();
+		if (wav.empty()) return false;
+		try {
+			abort_callback_dummy no_abort;   // 本地 WAV：不用调用方的 abort（避免被当成「用户中止」）
+			service_ptr_t<file> f;
+			filesystem::g_open(f, wav.c_str(), filesystem::open_mode_read, no_abort);
+			input_entry::g_open_for_decoding(m_decoder, f, wav.c_str(), no_abort);
+		} catch (const std::exception & ex) {
+			netease_log::write(std::string("foo_netease [input] 占位静音打不开：") + ex.what());
+			return false;
+		}
+		netease_data::note_silent_skip(id);
+		netease_log::write("foo_netease [input] 断网且这首歌没有缓存，静默跳过 id=" + std::to_string(id));
+		// 占位静音只负责让这次打开成功（不弹错误框）；紧接着主线程直接跳到下一首缓存的歌，
+		// 不要让 foobar 一首首打开占位曲目（切换太快会把 ESLyric 等插件搞崩）。
+		schedule_offline_jump(id);
+		return true;
+	}
+
 	void get_info(file_info & p_info, abort_callback & p_abort) {
 		const int call = g_get_info_calls.fetch_add(1);
 		const bool log_this = call < 6;
@@ -494,8 +763,8 @@ public:
 				" path=" + m_path.c_str() + " 缓存命中=" + (cache_hit ? "是" : "否") +
 				" 标题=「" + track.title + "」");
 		}
-		if (!cache_hit) {
-			// 缓存未命中（例如用户直接拖入 netease:// 链接）：同步取一次。
+		if (!cache_hit && system_online()) {
+			// 缓存未命中（例如用户直接拖入 netease:// 链接）：同步取一次。断网时跳过，别卡住。
 			netease::CookieJar jar;
 			std::unique_ptr<netease::NeteaseApi> holder;
 			make_api(jar, holder, p_abort);
@@ -538,7 +807,7 @@ public:
 				auto it = s_estMs.find(m_id);
 				if (it != s_estMs.end()) est = it->second;
 			}
-			if (est <= 0) {
+			if (est <= 0 && system_online()) {
 				try {
 					netease::CookieJar jar;
 					std::unique_ptr<netease::NeteaseApi> holder;

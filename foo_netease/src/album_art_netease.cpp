@@ -2,6 +2,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <wininet.h>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -36,6 +38,8 @@
 
 namespace {
 
+#pragma comment(lib, "wininet.lib")
+
 bool is_cover_type(const GUID & what) {
 	return what == album_art_ids::cover_front || what == album_art_ids::cover_back;
 }
@@ -49,22 +53,48 @@ int64_t parse_song_id(const char * path) {
 	return id > 0 ? id : 0;
 }
 
+// ---- 离线时快速失败 ----
+// 封面加载线程是串行的：一张没缓存的封面去等网络超时，会把后面已经缓存的封面全堵住。
+// 断网（系统报告没网络）或者刚才的封面下载因为网络失败过时，直接跳过在线请求，
+// 让已缓存的封面立刻显示；网络恢复后（最多 30 秒退避）自动继续在线获取。
+std::atomic<uint64_t> g_cover_offline_since_ms{ 0 };   // 0 = 没在退避
+
+uint64_t now_tick_ms() { return static_cast<uint64_t>(::GetTickCount64()); }
+
+bool cover_online_allowed() {
+	if (std::getenv("FOO_NETEASE_COVER_OFFLINE") || std::getenv("FOO_NETEASE_FORCE_OFFLINE")) return false;   // 测试/调试：强制按断网处理
+	DWORD flags = 0;
+	if (!::InternetGetConnectedState(&flags, 0)) return false;
+	const uint64_t since = g_cover_offline_since_ms.load();
+	if (since != 0 && now_tick_ms() - since < 30000) return false;
+	return true;
+}
+
+void note_cover_offline() { g_cover_offline_since_ms.store(now_tick_ms()); }
+void note_cover_online_ok() { g_cover_offline_since_ms.store(0); }
+
 // 取封面图字节。走我们自己的 HTTP 层（带登录 Cookie / Referer），
 // abort 贯穿，用户取消时不会白等满超时。
 bool fetch_cover_bytes(const std::string & url, std::string & bytes, abort_callback & abort) {
+	if (!cover_online_allowed()) return false;
 	netease::CookieJar jar;
 	jar.deserialize(netease::Session::instance().cookie_header());
 	netease::HttpRequestOptions options;
-	options.timeout_ms = 20000;
+	options.timeout_ms = 6000;
 	options.headers.push_back({ "Referer", "https://music.163.com" });
 	options.headers.push_back({ "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
 	options.abort_requested = [&abort] { return abort.is_aborting(); };
 
 	netease::HttpResult result = netease::http_get(url, jar, options);
 	if (!result.ok) {
+		if (result.error.find("已取消") == std::string::npos &&
+			result.error.find("WinHttp") != std::string::npos) {
+			note_cover_offline();
+		}
 		netease_log::write("foo_netease: 封面下载失败 —— " + result.error);
 		return false;
 	}
+	note_cover_online_ok();
 	bytes = std::move(result.response.body);
 	return !bytes.empty();
 }
@@ -88,9 +118,10 @@ std::string cover_url_for(int64_t id, abort_callback & abort) {
 	netease::TrackInfo track;
 	if (netease::MetaCache::instance().get(id, track) && !track.cover_url.empty()) return sized_cover_url(track.cover_url);
 
+	if (!cover_online_allowed()) return std::string();
 	netease::CookieJar jar;
 	jar.deserialize(netease::Session::instance().cookie_header());
-	auto api = std::make_unique<netease::NeteaseApi>(jar, 20000);
+	auto api = std::make_unique<netease::NeteaseApi>(jar, 8000);
 	api->set_abort([&abort] { return abort.is_aborting(); });
 	std::vector<int64_t> ids{ id };
 	std::vector<netease::TrackInfo> out;
@@ -123,6 +154,7 @@ public:
 				return album_art_data_impl::g_create(cached.data(), cached.size());
 			}
 		}
+		if (!cover_online_allowed()) throw exception_album_art_not_found();
 		if (id != m_id) {
 			m_id = id;
 			m_url = cover_url_for(id, p_abort);
@@ -242,6 +274,7 @@ public:
 		const bool cover_cached = netease_cover::has(id);
 		std::string url;
 		if (!cover_cached) {
+			if (!cover_online_allowed()) throw exception_album_art_not_found();
 			url = cover_url_for(id, p_abort);
 			if (url.empty()) throw exception_album_art_not_found();
 		}
@@ -468,7 +501,7 @@ void prefetch_async(int64_t id) {
 	fb2k::splitTask([id] {
 		std::string bytes;
 		abort_callback_dummy no_abort;
-		if (!netease_cover::get(id, bytes)) {
+		if (!netease_cover::get(id, bytes) && cover_online_allowed()) {
 			const std::string url = cover_url_for(id, no_abort);
 			if (!url.empty() && fetch_cover_bytes(url, bytes, no_abort)) {
 				netease_cover::put(id, bytes);

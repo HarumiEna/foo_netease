@@ -1610,6 +1610,28 @@ bool is_no_source(int64_t song_id) {
 void note_open_failed() { g_open_failed.store(true); }
 
 bool take_open_failed() { return g_open_failed.exchange(false); }
+
+namespace {
+std::mutex g_silent_mu;
+int64_t g_silent_id = 0;
+uint64_t g_silent_at = 0;
+} // namespace
+
+void note_silent_skip(int64_t song_id) {
+	std::lock_guard<std::mutex> lock(g_silent_mu);
+	g_silent_id = song_id;
+	g_silent_at = static_cast<uint64_t>(::GetTickCount64());
+}
+
+bool take_silent_skip(int64_t song_id) {
+	std::lock_guard<std::mutex> lock(g_silent_mu);
+	if (g_silent_id == song_id &&
+		static_cast<uint64_t>(::GetTickCount64()) - g_silent_at < 3000) {
+		g_silent_id = 0;
+		return true;
+	}
+	return false;
+}
 void recent_local_add(int64_t song_id) {
 	if (song_id <= 0) return;
 	{
@@ -2254,6 +2276,40 @@ std::string find_song(int64_t id, const std::string & level) {
 	return std::string();
 }
 
+std::string find_song_any(int64_t id) {
+	if (id <= 0 || root_dir().empty()) return std::string();
+	const std::string prefix = std::to_string(id) + "_";
+	std::error_code ec;
+	const std::filesystem::path dir(netease::to_wide(songs_dir()));
+	std::filesystem::directory_iterator it(dir, ec), end;
+	if (ec) return std::string();
+	auto rank = [](const std::string & name) {
+		if (name.find("_jymaster.") != std::string::npos) return 6;
+		if (name.find("_hires.") != std::string::npos) return 5;
+		if (name.find("_lossless.") != std::string::npos) return 4;
+		if (name.find("_exhigh.") != std::string::npos) return 3;
+		if (name.find("_higher.") != std::string::npos) return 2;
+		if (name.find("_standard.") != std::string::npos) return 1;
+		return 0;
+	};
+	std::string best;
+	int best_rank = -1;
+	for (; it != end; it.increment(ec)) {
+		if (ec) break;
+		const std::string name = netease::to_utf8(it->path().filename().wstring());
+		if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) continue;
+		if (name.size() >= 5 && name.compare(name.size() - 5, 5, ".part") == 0) continue;
+		std::error_code ec2;
+		if (!it->is_regular_file(ec2) || ec2) continue;
+		const int r = rank(name);
+		if (r > best_rank) {
+			best_rank = r;
+			best = netease::to_utf8(it->path().wstring());
+		}
+	}
+	return best;
+}
+
 std::string song_path(int64_t id, const std::string & level, const std::string & ext) {
 	return join2(songs_dir(), std::to_string(id) + "_" + sanitize_level(level) + "." + sanitize_ext(ext));
 }
@@ -2261,6 +2317,125 @@ std::string song_path(int64_t id, const std::string & level, const std::string &
 std::string cover_path(int64_t id, int px) {
 	return join2(covers_dir(), std::to_string(id) + "_" +
 		(px > 0 ? std::to_string(px) : std::string("orig")) + ".img");
+}
+
+namespace {
+
+std::mutex g_index_mutex;
+std::set<int64_t> g_cached_ids;
+bool g_index_loaded = false;
+
+// 从缓存文件名 <id>_<音质>.<ext> 里取歌曲 id。
+int64_t cache_id_from_name(const std::string & name) {
+	size_t i = 0;
+	while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
+	if (i == 0 || i >= name.size() || name[i] != '_') return 0;
+	try {
+		return std::stoll(name.substr(0, i));
+	} catch (...) {
+		return 0;
+	}
+}
+
+} // namespace
+
+void index_refresh() {
+	std::set<int64_t> ids;
+	std::error_code ec;
+	const std::filesystem::path dir(netease::to_wide(songs_dir()));
+	std::filesystem::directory_iterator it(dir, ec), end;
+	if (!ec) {
+		for (; it != end; it.increment(ec)) {
+			if (ec) break;
+			const std::string name = netease::to_utf8(it->path().filename().wstring());
+			if (name.size() >= 5 && name.compare(name.size() - 5, 5, ".part") == 0) continue;
+			std::error_code ec2;
+			if (!it->is_regular_file(ec2) || ec2) continue;
+			const int64_t id = cache_id_from_name(name);
+			if (id > 0) ids.insert(id);
+		}
+	}
+	std::lock_guard<std::mutex> lock(g_index_mutex);
+	g_cached_ids.swap(ids);
+	g_index_loaded = true;
+}
+
+void index_note_file(const std::string & path) {
+	if (path.empty()) return;
+	const size_t slash = path.find_last_of("\\/");
+	const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+	const int64_t id = cache_id_from_name(name);
+	if (id <= 0) return;
+	std::lock_guard<std::mutex> lock(g_index_mutex);
+	g_cached_ids.insert(id);
+}
+
+bool is_cached_song(int64_t id) {
+	if (id <= 0) return false;
+	{
+		std::lock_guard<std::mutex> lock(g_index_mutex);
+		if (g_index_loaded) return g_cached_ids.count(id) > 0;
+	}
+	index_refresh();
+	std::lock_guard<std::mutex> lock(g_index_mutex);
+	return g_cached_ids.count(id) > 0;
+}
+
+void migrate_from(const std::string & old_root) {
+	const std::string new_root = root_dir();
+	if (old_root.empty() || new_root.empty()) return;
+	std::error_code eqec;
+	if (std::filesystem::exists(std::filesystem::path(netease::to_wide(old_root)), eqec) && !eqec &&
+		std::filesystem::exists(std::filesystem::path(netease::to_wide(new_root)), eqec) && !eqec &&
+		std::filesystem::equivalent(std::filesystem::path(netease::to_wide(old_root)),
+			std::filesystem::path(netease::to_wide(new_root)), eqec) && !eqec) {
+		return;   // 同一个目录
+	}
+	size_t moved = 0, failed = 0;
+	for (const char * sub : { "songs", "covers" }) {
+		const std::filesystem::path src_dir(netease::to_wide(join2(old_root, sub)));
+		const std::filesystem::path dst_dir(netease::to_wide(join2(new_root, sub)));
+		std::error_code ec;
+		if (!std::filesystem::exists(src_dir, ec) || ec) continue;
+		std::filesystem::create_directories(dst_dir, ec);
+		std::filesystem::directory_iterator it(src_dir, ec), end;
+		for (; it != end; it.increment(ec)) {
+			if (ec) break;
+			std::error_code e2;
+			if (!it->is_regular_file(e2) || e2) continue;
+			const std::string name = netease::to_utf8(it->path().filename().wstring());
+			if (name.size() >= 5 && name.compare(name.size() - 5, 5, ".part") == 0) continue;
+			const std::filesystem::path dst = dst_dir / it->path().filename();
+			std::error_code e3;
+			if (std::filesystem::exists(dst, e3) && !e3) continue;   // 目标已有：保留
+			std::error_code ecopy;
+			std::filesystem::copy_file(it->path(), dst, std::filesystem::copy_options::none, ecopy);
+			if (ecopy) { ++failed; continue; }
+			std::error_code er;
+			std::filesystem::remove(it->path(), er);
+			++moved;
+		}
+	}
+	index_refresh();
+	if (moved > 0 || failed > 0) {
+		netease_log::write("foo_netease: 缓存迁移 —— 移动 " + std::to_string(moved) +
+			" 个文件" + (failed > 0 ? ("，失败 " + std::to_string(failed) + " 个") : std::string()) +
+			"：" + old_root + " → " + new_root);
+	}
+}
+
+void migrate_legacy_async() {
+	const std::string configured = netease::Session::instance().cache_dir();
+	if (configured.empty()) return;   // 用的就是默认目录，没有“旧目录”要搬
+	const std::string profile = netease_log::profile_dir();
+	if (profile.empty()) return;
+	const std::string legacy = join2(profile, "foo_netease_cache");
+	fb2k::splitTask([legacy] {
+		try {
+			migrate_from(legacy);
+		} catch (...) {
+		}
+	});
 }
 
 void touch(const std::string & path) {
@@ -2330,6 +2505,7 @@ void maintain() {
 	// 歌曲缓存与封面缓存各有各的上限；0 = 关闭该类别并清空它。
 	maintain_dir(songs_dir(), netease::Session::instance().cache_limit_mb(), "歌曲");
 	maintain_dir(covers_dir(), netease::Session::instance().cover_cache_limit_mb(), "封面");
+	index_refresh();   // 清理可能删了文件，重建已缓存歌曲索引
 }
 
 void maintain_async() {

@@ -202,6 +202,7 @@ SongUrlInfo NeteaseApi::song_url(int64_t id, const std::string & level, const st
 	ApiCall call = weapi_post("/song/enhance/player/url/v1", body);
 	info.raw = call.json;
 	if (!call.ok) {
+		info.network_error = (call.http_status == 0);   // 没收到 HTTP 回应 = 网络层失败
 		info.error = call.error.empty() ? ("服务端返回 code=" + call.json.find("code")->as_string("?")) : call.error;
 		if (!call.raw_body.empty() && info.error.empty()) info.error = call.raw_body;
 		return info;

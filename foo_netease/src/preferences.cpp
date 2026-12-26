@@ -253,8 +253,20 @@ private:
 		while (!dir.empty() && (dir[dir.size() - 1] == ' ' || dir[dir.size() - 1] == '\t')) {
 			dir.erase(dir.size() - 1);
 		}
+		const std::string old_root = netease_cache::root_dir();
 		netease::Session::instance().set_cache_dir(dir);
-		log_line("foo_netease: 缓存目录 = " + netease_cache::root_dir());
+		const std::string new_root = netease_cache::root_dir();
+		if (new_root != old_root) {
+			// 换了缓存目录：把旧目录里已有的歌曲/封面缓存搬到新目录（后台），别让旧缓存直接失效。
+			fb2k::splitTask([old_root] {
+				try {
+					netease_cache::migrate_from(old_root);
+				} catch (...) {
+				}
+			});
+		}
+		netease_cache::maintain_async();
+		log_line("foo_netease: 缓存目录 = " + new_root);
 	}
 
 	void OnCacheLimitChanged(UINT, int, CWindow) {
